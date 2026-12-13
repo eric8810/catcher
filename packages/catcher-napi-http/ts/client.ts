@@ -30,6 +30,7 @@ export type CatcherErrorCode =
   | 'DECODE_ERROR'
   | 'INVALID_CONFIG'
   | 'SSE_TIMEOUT'
+  | 'RESPONSE_TOO_LARGE'
   | 'INTERNAL_ERROR'
 
 export type CatcherErrorPhase =

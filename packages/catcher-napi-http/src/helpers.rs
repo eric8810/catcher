@@ -10,6 +10,8 @@ pub(crate) fn parse_method(s: &str) -> napi::Result<HttpMethod> {
         "PUT" => Ok(HttpMethod::PUT),
         "DELETE" => Ok(HttpMethod::DELETE),
         "PATCH" => Ok(HttpMethod::PATCH),
+        "PROPFIND" => Ok(HttpMethod::PROPFIND),
+        "REPORT" => Ok(HttpMethod::REPORT),
         other => Err(napi::Error::from_reason(format!(
             "Unknown HTTP method: {other}"
         ))),

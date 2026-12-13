@@ -28,9 +28,9 @@ use catcher_core::CatcherError;
 /// Phase 6: 增加 per-request cancel (N-03)
 /// Phase 7: 增加 Semaphore 并发控制 + 优先级队列 (A-01)
 pub struct HttpTransport {
-    /// 底层客户端 — RwLock 包装以支持 network_changed() 热替换
+    /// 底层客户端（双栈：带重试 / 不带重试）— RwLock 包装以支持 network_changed() 热替换
     /// （重建连接池，丢弃网络切换后残留的半开 keep-alive 连接）
-    client: RwLock<ClientWithMiddleware>,
+    client: RwLock<TransportClients>,
     config: Arc<HttpClientConfig>,
     /// 共享 DNS 解析器 — 仅显式启用 Catcher DNS 时存在。
     #[cfg(feature = "hickory-dns")]
@@ -121,10 +121,10 @@ impl HttpTransport {
         })
     }
 
-    /// 当前底层客户端的克隆（ClientWithMiddleware 内部是 Arc，克隆开销小）。
+    /// 当前底层双客户端栈的克隆（ClientWithMiddleware 内部是 Arc，克隆开销小）。
     /// 锁中毒时直接取内部值：client 的写入是整体赋值，不存在半更新状态，
     /// 且 panic 不能穿过 C ABI（会导致宿主进程 abort）。
-    fn client(&self) -> ClientWithMiddleware {
+    fn clients(&self) -> TransportClients {
         self.client
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -196,6 +196,28 @@ impl HttpTransport {
     }
 }
 
+/// 双客户端栈：默认路径（带重试中间件）与不重放路径（不带重试中间件）。
+///
+/// `no_auto_replay` 请求（issue #41）走 `no_retry`，从结构上保证重试中间件
+/// 不会重发该请求；两者共享同一个底层 reqwest::Client（连接池复用），
+/// 仅中间件栈不同。
+#[derive(Clone)]
+struct TransportClients {
+    default: ClientWithMiddleware,
+    no_retry: ClientWithMiddleware,
+}
+
+impl TransportClients {
+    /// 按请求的 no_auto_replay 标记选择客户端。
+    fn pick(&self, no_auto_replay: bool) -> ClientWithMiddleware {
+        if no_auto_replay {
+            self.no_retry.clone()
+        } else {
+            self.default.clone()
+        }
+    }
+}
+
 /// 构建底层 reqwest + middleware 客户端。
 /// 独立函数以便 network_changed() 热重建连接池时复用。
 fn build_middleware_client(
@@ -204,7 +226,7 @@ fn build_middleware_client(
     #[cfg(feature = "hickory-dns")] dns_resolver: Option<
         &Arc<crate::transport::dns::ReqwestDnsResolver>,
     >,
-) -> Result<ClientWithMiddleware, CatcherError> {
+) -> Result<TransportClients, CatcherError> {
     let mut reqwest_builder = Client::builder()
         .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
         .pool_max_idle_per_host(config.pool.max_idle_per_host)
@@ -305,8 +327,8 @@ fn build_middleware_client(
         .build()
         .map_err(|e| CatcherError::Internal(format!("reqwest build error: {e}")))?;
 
-    // Phase 3: Wrap with middleware (retry)
-    let mut client_builder = MiddlewareBuilder::new(reqwest_client);
+    // 默认路径：重试中间件（仅当配置了 retry 时）
+    let mut client_builder = MiddlewareBuilder::new(reqwest_client.clone());
     if let Some(ref retry) = config.retry {
         let policy = build_retry_policy(retry);
         client_builder = client_builder.with(MetricsRetryMiddleware::new(
@@ -314,8 +336,13 @@ fn build_middleware_client(
             metrics.http_retries_weak(),
         ));
     }
+    let default = client_builder.build();
 
-    Ok(client_builder.build())
+    // 不重放路径（issue #41）：不带任何中间件，no_auto_replay 请求只发送一次。
+    // 注意：此栈须保持为空——后续若新增影响重发语义的中间件，需重新评估。
+    let no_retry = ClientWithMiddleware::from(reqwest_client);
+
+    Ok(TransportClients { default, no_retry })
 }
 
 impl HttpTransport {
@@ -323,9 +350,12 @@ impl HttpTransport {
     ///
     /// HTTP 421 表示当前连接无法为目标源站提供权威响应。收到 421 后仅重建
     /// 当前传输实例的连接池，并在新连接上重试一次；其他传输实例和飞行中的
-    /// 请求不受影响。
+    /// 请求不受影响。设置 `HttpRequest::no_auto_replay` 时跳过该 421 恢复重发
+    /// （issue #41）：有副作用的请求只发出一次，由调用方读回核对后自行决定。
+    /// 连接池仍会重建：返回 421 的连接被退役，调用方的后续请求走新连接。
     pub async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, CatcherError> {
         let retry_request = request.clone();
+        let no_auto_replay = request.no_auto_replay;
         let (_, result) = self
             .execute_with_token(
                 0,                                          // dummy request_id, not registered for cancel
@@ -341,7 +371,11 @@ impl HttpTransport {
         // non-idempotent method, over a different connection. Rebuilding this
         // transport's client retires its pooled connections without cancelling
         // unrelated in-flight requests or touching other HttpTransport values.
+        // no_auto_replay 只约束重发；连接池照常重建，原 421 结果原样返回。
         self.network_changed()?;
+        if no_auto_replay {
+            return result;
+        }
         self.metrics.increment_http_retries();
         let (_, retry_result) = self
             .execute_with_token(0, tokio_util::sync::CancellationToken::new(), retry_request)
@@ -385,17 +419,20 @@ impl HttpTransport {
         // A-01: Acquire concurrency slot — priority queue or semaphore
         let result = if let Some(ref queue) = self.priority_queue {
             // Priority queue path: handles both concurrency and priority ordering
-            let client = self.client();
+            let clients = self.clients();
             let config = self.config.clone();
             let priority = request.priority;
             let timeout_ms = request.timeout_ms;
+            let no_auto_replay = request.no_auto_replay;
 
             let queue_result = tokio::select! {
                 r = queue.submit(priority, timeout_ms, move || {
-                    let c = client.clone();
+                    let clients = clients.clone();
                     let cfg = config.clone();
-                    let req = request;
-                    async move { execute_http_request(c, cfg, req).await }
+                    async move {
+                        let c = clients.pick(no_auto_replay);
+                        execute_http_request(c, cfg, request).await
+                    }
                 }) => r,
                 _ = per_request_token.cancelled() => {
                     let elapsed_us = start.elapsed().as_micros() as u64;
@@ -555,7 +592,13 @@ impl HttpTransport {
 
     /// 使用预分配的 token 执行请求（N-03，供 FFI 层使用）。
     async fn do_execute(&self, request: HttpRequest) -> Result<HttpResponse, CatcherError> {
-        execute_http_request(self.client(), self.config.clone(), request).await
+        let clients = self.clients();
+        execute_http_request(
+            clients.pick(request.no_auto_replay),
+            self.config.clone(),
+            request,
+        )
+        .await
     }
 
     /// 流式执行 HTTP 请求（N-02），逐 chunk 通过回调推送。
@@ -569,13 +612,7 @@ impl HttpTransport {
     ) -> Result<(), CatcherError> {
         use tokio_stream::StreamExt;
 
-        let method = match request.method {
-            HttpMethod::GET => reqwest::Method::GET,
-            HttpMethod::POST => reqwest::Method::POST,
-            HttpMethod::PUT => reqwest::Method::PUT,
-            HttpMethod::DELETE => reqwest::Method::DELETE,
-            HttpMethod::PATCH => reqwest::Method::PATCH,
-        };
+        let method = to_reqwest_method(request.method);
 
         let url = if request.url.starts_with("http") {
             request.url
@@ -587,7 +624,8 @@ impl HttpTransport {
             )
         };
 
-        let client = self.client();
+        let clients = self.clients();
+        let client = clients.pick(request.no_auto_replay);
         let mut req = client.request(method, &url);
         for (k, v) in &self.config.default_headers {
             req = req.header(k, v);
@@ -640,13 +678,32 @@ impl HttpTransport {
         // Notify headers first
         chunk_callback(StreamEvent::Headers { status, headers });
 
-        // Stream chunks with cancel monitoring
+        // Stream chunks with cancel monitoring + byte budget (issue #41)
+        let budget = request.max_response_bytes;
+        let mut received: u64 = 0;
         let mut stream = response.bytes_stream();
         loop {
             tokio::select! {
                 chunk_opt = stream.next() => {
                     match chunk_opt {
-                        Some(Ok(chunk)) => chunk_callback(StreamEvent::Chunk(chunk)),
+                        Some(Ok(chunk)) => {
+                            // 字节预算：超出时整块丢弃该 chunk 并停止读取（不缓冲整个响应）
+                            if let Some(limit) = budget {
+                                let total = received.saturating_add(chunk.len() as u64);
+                                if total > limit {
+                                    chunk_callback(StreamEvent::Error(format!(
+                                        "response byte budget exceeded: budget {limit} bytes"
+                                    )));
+                                    return Err(CatcherError::ResponseTooLarge {
+                                        status,
+                                        limit,
+                                        received: total,
+                                    });
+                                }
+                                received = total;
+                            }
+                            chunk_callback(StreamEvent::Chunk(chunk));
+                        }
                         Some(Err(e)) => {
                             chunk_callback(StreamEvent::Error(format!("stream read error: {e}")));
                             return Err(CatcherError::Internal(format!("stream read: {e}")));
@@ -757,13 +814,8 @@ async fn execute_http_request(
 ) -> Result<HttpResponse, CatcherError> {
     let start = Instant::now();
 
-    let method = match request.method {
-        HttpMethod::GET => reqwest::Method::GET,
-        HttpMethod::POST => reqwest::Method::POST,
-        HttpMethod::PUT => reqwest::Method::PUT,
-        HttpMethod::DELETE => reqwest::Method::DELETE,
-        HttpMethod::PATCH => reqwest::Method::PATCH,
-    };
+    let method = to_reqwest_method(request.method);
+    let max_bytes = request.max_response_bytes;
 
     let url = if request.url.starts_with("http") {
         request.url
@@ -826,10 +878,32 @@ async fn execute_http_request(
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
         .collect();
-    let body = response
-        .bytes()
-        .await
-        .map_err(|e| CatcherError::Internal(format!("read body: {e}")))?;
+    let body = match max_bytes {
+        None => response
+            .bytes()
+            .await
+            .map_err(|e| CatcherError::Internal(format!("read body: {e}")))?,
+        Some(limit) => {
+            // 字节预算（issue #41）：增量读取，超出即停止，不缓冲整个响应
+            use tokio_stream::StreamExt;
+            let mut stream = response.bytes_stream();
+            let mut body = Vec::new();
+            let mut received: u64 = 0;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| CatcherError::Internal(format!("read body: {e}")))?;
+                received += chunk.len() as u64;
+                if received > limit {
+                    return Err(CatcherError::ResponseTooLarge {
+                        status,
+                        limit,
+                        received,
+                    });
+                }
+                body.extend_from_slice(&chunk);
+            }
+            bytes::Bytes::from(body)
+        }
+    };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -873,6 +947,27 @@ async fn execute_http_request(
         body: response_body,
         elapsed_ms,
     })
+}
+
+/// 将公共 HttpMethod 映射为 reqwest 方法。
+///
+/// PROPFIND / REPORT 是 WebDAV 扩展方法（RFC 4918 / RFC 3253）。
+/// `http::Method::from_bytes` 可构造任意合法方法 token；这两个字面量是
+/// 静态常量，from_bytes 对其不会失败。
+fn to_reqwest_method(method: HttpMethod) -> reqwest::Method {
+    match method {
+        HttpMethod::GET => reqwest::Method::GET,
+        HttpMethod::POST => reqwest::Method::POST,
+        HttpMethod::PUT => reqwest::Method::PUT,
+        HttpMethod::DELETE => reqwest::Method::DELETE,
+        HttpMethod::PATCH => reqwest::Method::PATCH,
+        HttpMethod::PROPFIND => {
+            reqwest::Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid method token")
+        }
+        HttpMethod::REPORT => {
+            reqwest::Method::from_bytes(b"REPORT").expect("REPORT is a valid method token")
+        }
+    }
 }
 
 fn map_middleware_error_standalone(
@@ -1038,6 +1133,41 @@ mod tests {
         assert_eq!(transport.network_generation.load(Ordering::SeqCst), 1);
         assert_eq!(transport.metrics().http_retries, 1);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// no_auto_replay 遇 421：请求只发一次，连接池仍被重建。
+    #[tokio::test]
+    async fn misdirected_no_auto_replay_resets_pool_without_replay() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/dav/res"))
+            .respond_with(ResponseTemplate::new(421).set_body_string("misdirected"))
+            .mount(&server)
+            .await;
+
+        let transport = HttpTransport::new(HttpClientConfig {
+            base_url: server.uri(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let error = transport
+            .execute(HttpRequest {
+                method: HttpMethod::PUT,
+                url: "/dav/res".into(),
+                no_auto_replay: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, CatcherError::HttpError { status: 421, .. }));
+        assert_eq!(transport.network_generation.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.metrics().http_retries, 0);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

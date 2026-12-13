@@ -119,6 +119,21 @@ fn parse_headers_json(headers_json: *const c_char) -> HashMap<String, String> {
     serde_json::from_str::<HashMap<String, String>>(json_str).unwrap_or_default()
 }
 
+/// 解析 C 侧方法字符串为 HttpMethod（大小写不敏感），
+/// 含 WebDAV 扩展方法 PROPFIND / REPORT（issue #41）。
+fn parse_http_method(s: &str) -> Option<HttpMethod> {
+    match s.to_uppercase().as_str() {
+        "GET" => Some(HttpMethod::GET),
+        "POST" => Some(HttpMethod::POST),
+        "PUT" => Some(HttpMethod::PUT),
+        "DELETE" => Some(HttpMethod::DELETE),
+        "PATCH" => Some(HttpMethod::PATCH),
+        "PROPFIND" => Some(HttpMethod::PROPFIND),
+        "REPORT" => Some(HttpMethod::REPORT),
+        _ => None,
+    }
+}
+
 fn invoke_http_callback(callback: EventCallback, event_name: &str, json: String, user_data: usize) {
     let c_event = CString::new(event_name.replace('\0', "")).unwrap_or_default();
     let c_json = CString::new(json.replace('\0', "")).unwrap_or_default();
@@ -311,17 +326,13 @@ pub unsafe extern "C" fn catcher_http_execute(
         None
     };
     let ud = user_data as usize;
-    let http_method = match method_str.to_uppercase().as_str() {
-        "GET" => HttpMethod::GET,
-        "POST" => HttpMethod::POST,
-        "PUT" => HttpMethod::PUT,
-        "DELETE" => HttpMethod::DELETE,
-        "PATCH" => HttpMethod::PATCH,
-        other => {
+    let http_method = match parse_http_method(&method_str) {
+        Some(m) => m,
+        None => {
             invoke_http_callback(
                 callback,
                 "http_result",
-                error_json(&format!("Unsupported HTTP method: {other}")),
+                error_json(&format!("Unsupported HTTP method: {method_str}")),
                 ud,
             );
             return;
@@ -391,17 +402,13 @@ pub unsafe extern "C" fn catcher_http_execute_with_id(
         None
     };
     let ud = user_data as usize;
-    let http_method = match method_str.to_uppercase().as_str() {
-        "GET" => HttpMethod::GET,
-        "POST" => HttpMethod::POST,
-        "PUT" => HttpMethod::PUT,
-        "DELETE" => HttpMethod::DELETE,
-        "PATCH" => HttpMethod::PATCH,
-        other => {
+    let http_method = match parse_http_method(&method_str) {
+        Some(m) => m,
+        None => {
             invoke_http_callback(
                 callback,
                 "http_result",
-                error_json(&format!("Unsupported HTTP method: {other}")),
+                error_json(&format!("Unsupported HTTP method: {method_str}")),
                 ud,
             );
             return 0;
@@ -610,17 +617,14 @@ pub unsafe extern "C" fn catcher_http_execute_stream(
         None
     };
     let ud = user_data as usize;
-    let http_method = match method_str.to_uppercase().as_str() {
-        "GET" => HttpMethod::GET,
-        "POST" => HttpMethod::POST,
-        "PUT" => HttpMethod::PUT,
-        "DELETE" => HttpMethod::DELETE,
-        "PATCH" => HttpMethod::PATCH,
-        other => {
+    let http_method = match parse_http_method(&method_str) {
+        Some(m) => m,
+        None => {
             invoke_http_callback(
                 callback,
                 "stream_error",
-                serde_json::json!({"error": format!("Unsupported method: {other}")}).to_string(),
+                serde_json::json!({"error": format!("Unsupported method: {method_str}")})
+                    .to_string(),
                 ud,
             );
             return 0;
