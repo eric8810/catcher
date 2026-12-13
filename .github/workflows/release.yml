@@ -17,9 +17,43 @@ permissions:
 
 jobs:
   # ──────────────────────────────────────────────
+  # 0. npm 发布预检 — npm 使用 Trusted Publisher（OIDC）发布，不需要 token。
+  #    依赖 id-token: write 权限与 npm CLI >= 11.5.1（Node >= 22.14）。
+  #    npm CLI 先尝试 OIDC，再回退到 token；检测到 npmrc 里有 token 时给出提醒。
+  # ──────────────────────────────────────────────
+  verify-npm-publish-env:
+    if: "!startsWith(github.ref, 'refs/tags/catcher_core-v')"
+    permissions:
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Check npm CLI and OIDC availability
+        run: |
+          set -euo pipefail
+          npm install -g npm@^11.5.1 >/dev/null
+          echo "node $(node --version), npm $(npm --version)"
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" ]; then
+            echo "::error::OIDC token is unavailable: publishing jobs need 'permissions: id-token: write'"
+            exit 1
+          fi
+          # npm CLI 先尝试 OIDC，再回退到 token；检测到 token 时给出提醒
+          for rc in "${NPM_CONFIG_USERCONFIG:-}" "$HOME/.npmrc"; do
+            if [ -n "$rc" ] && [ -f "$rc" ] && grep -qsE '(^|:)_auth(Token)?=' "$rc"; then
+              echo "::warning::$rc 配置了 npm token；Trusted Publisher 发布不需要它"
+            fi
+          done
+  # ──────────────────────────────────────────────
   # 1. npm TS packages (catcher-core/http/ws/web)
   # ──────────────────────────────────────────────
   publish-npm-ts:
+    needs: verify-npm-publish-env
+    permissions:
+      contents: read
+      id-token: write
     if: >-
       github.event_name != 'workflow_dispatch' &&
       !startsWith(github.ref, 'refs/tags/catcher_core-v')
@@ -29,23 +63,34 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - run: pnpm install
       - run: pnpm build
-      - run: pnpm --filter @eric8810/catcher-core publish --no-git-checks --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - run: pnpm --filter @eric8810/catcher-http publish --no-git-checks --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - run: pnpm --filter @eric8810/catcher-ws publish --no-git-checks --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - run: pnpm --filter @eric8810/catcher-web publish --no-git-checks --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - run: npm install -g npm@^11.5.1
+      # pnpm 10.15.1 的 publish 不支持 OIDC：先用 pnpm pack 把 workspace:* 转成
+      # 真实版本，再交给 npm CLI 以 Trusted Publisher 身份发布。
+      - name: Publish TS packages (trusted publishing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 已在注册表上的版本直接跳过，失败后重跑不会卡在 E403
+          while read -r name dir; do
+            version="$(node -p "require('./packages/$dir/package.json').version")"
+            if npm view "@eric8810/$name@$version" version >/dev/null 2>&1; then
+              echo "@eric8810/$name@$version already on npm; skipping"
+              continue
+            fi
+            out="$(mktemp -d)"
+            pnpm --filter "@eric8810/$name" pack --pack-destination "$out" >/dev/null
+            npm publish "$out"/*.tgz --access public </dev/null
+          done <<'PACKAGES'
+          catcher-core catcher-core-ts
+          catcher-http catcher-http-ts
+          catcher-ws catcher-ws-ts
+          catcher-web catcher-web
+          PACKAGES
 
   # ──────────────────────────────────────────────
   # 2. napi native packages (cross-platform)
@@ -56,6 +101,7 @@ jobs:
   #               linux-arm64-musl, win32-arm64-msvc
   # ──────────────────────────────────────────────
   publish-napi-http:
+    needs: verify-npm-publish-env
     if: "!startsWith(github.ref, 'refs/tags/catcher_core-v')"
     runs-on: ${{ matrix.settings.host }}
     strategy:
@@ -146,6 +192,7 @@ jobs:
           retention-days: 1
 
   publish-napi-ws:
+    needs: verify-npm-publish-env
     if: "!startsWith(github.ref, 'refs/tags/catcher_core-v')"
     runs-on: ${{ matrix.settings.host }}
     strategy:
@@ -235,6 +282,9 @@ jobs:
 
   publish-napi-assemble:
     needs: [publish-napi-http, publish-napi-ws]
+    permissions:
+      contents: read
+      id-token: write
     if: "!startsWith(github.ref, 'refs/tags/catcher_core-v')"
     runs-on: ubuntu-latest
     steps:
@@ -242,7 +292,7 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - name: Validate manual NAPI release
@@ -262,6 +312,7 @@ jobs:
             exit 1
           fi
       - run: pnpm install
+      - run: npm install -g npm@^11.5.1
       - name: Download all napi artifacts
         uses: actions/download-artifact@v4
         with:
@@ -340,18 +391,31 @@ jobs:
           done
       - name: Build napi-http TS wrappers
         run: pnpm --filter @eric8810/catcher-napi-http build:ts
-      - name: Prepublish napi-http (update optionalDeps + publish sub-packages)
+      # napi prepublish 对每个平台目录执行 npm publish 并回写主包 optionalDependencies，
+      # 鉴权完全交给 npm CLI（Trusted Publisher / OIDC）。
+      - name: Publish napi-http platform packages and main package (trusted publishing)
+        working-directory: packages/catcher-napi-http
+        shell: bash
         run: |
-          cd packages/catcher-napi-http
+          set -euo pipefail
+          # 已发布的平台子包先移出 npm/：napi prepublish 会跳过缺失的目录，
+          # 失败后重跑不会卡在 E403
+          for dir in npm/*/; do
+            [ -f "$dir/package.json" ] || continue
+            dir="${dir%/}"
+            id="$(node -p "require('./$dir/package.json').name+'@'+require('./$dir/package.json').version")"
+            if npm view "$id" version >/dev/null 2>&1; then
+              echo "$id already on npm; removing $dir"
+              rm -rf "$dir"
+            fi
+          done
           pnpm exec napi prepublish --skip-gh-release
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - name: Publish catcher-napi-http main package
-        run: |
-          cd packages/catcher-napi-http
-          npm publish --access public --ignore-scripts
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          main="$(node -p "require('./package.json').name+'@'+require('./package.json').version")"
+          if npm view "$main" version >/dev/null 2>&1; then
+            echo "$main already on npm; skipping"
+          else
+            npm publish --access public --ignore-scripts </dev/null
+          fi
 
       # ── catcher-napi-ws ──
       - name: Place napi-ws artifacts
@@ -379,18 +443,27 @@ jobs:
           done
       - name: Build napi-ws TS wrappers
         run: pnpm --filter @eric8810/catcher-napi-ws build:ts
-      - name: Prepublish napi-ws (update optionalDeps + publish sub-packages)
+      - name: Publish napi-ws platform packages and main package (trusted publishing)
+        working-directory: packages/catcher-napi-ws
+        shell: bash
         run: |
-          cd packages/catcher-napi-ws
+          set -euo pipefail
+          for dir in npm/*/; do
+            [ -f "$dir/package.json" ] || continue
+            dir="${dir%/}"
+            id="$(node -p "require('./$dir/package.json').name+'@'+require('./$dir/package.json').version")"
+            if npm view "$id" version >/dev/null 2>&1; then
+              echo "$id already on npm; removing $dir"
+              rm -rf "$dir"
+            fi
+          done
           pnpm exec napi prepublish --skip-gh-release
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      - name: Publish catcher-napi-ws main package
-        run: |
-          cd packages/catcher-napi-ws
-          npm publish --access public --ignore-scripts
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          main="$(node -p "require('./package.json').name+'@'+require('./package.json').version")"
+          if npm view "$main" version >/dev/null 2>&1; then
+            echo "$main already on npm; skipping"
+          else
+            npm publish --access public --ignore-scripts </dev/null
+          fi
 
   # ──────────────────────────────────────────────
   # 3. Rust crates (crates.io)

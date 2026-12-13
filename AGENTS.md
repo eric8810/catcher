@@ -91,7 +91,8 @@ catcher-core → catcher-http / catcher-ws → catcher-ffi / catcher-uniffi / ca
 
 | Job | 发布目标 | 说明 |
 |-----|---------|------|
-| `publish-npm-ts` | npm (4 个 TS 包) | `pnpm publish --access public` |
+| `verify-npm-publish-env` | — | npm 发布预检：npm CLI >= 11.5.1、`id-token: write` 可用；检测到 npm token 时给出提醒 |
+| `publish-npm-ts` | npm (4 个 TS 包) | `pnpm pack` + `npm publish`（Trusted Publisher / OIDC） |
 | `publish-napi-http` | npm (napi-http 跨平台) | 8 个 target 构建 `.node` 文件 + 子包分发 |
 | `publish-napi-ws` | npm (napi-ws 跨平台) | 8 个 target 构建 `.node` 文件 + 子包分发 |
 | `publish-napi-assemble` | npm (napi 组装发布) | `napi create-npm-dir` + `napi prepublish`（发布子包）+ `npm publish`（主包） |
@@ -103,11 +104,13 @@ catcher-core → catcher-http / catcher-ws → catcher-ffi / catcher-uniffi / ca
 |-----|---------|------|
 | `publish-flutter` | pub.dev (`catcher_core`) | `dart pub publish --force`（OIDC 认证） |
 
-### 必需的 GitHub Secrets
+npm 与 pub.dev 都通过 OIDC 发布，工作流不使用 npm token。已在注册表上的版本会被跳过，发布中途失败后可以直接重跑。
 
-| Secret | 用途 |
+### 必需的 GitHub Secrets 与发布配置
+
+| Secret / 配置 | 用途 |
 |--------|------|
-| `NPM_TOKEN` | npm 发布 token（Automation 类型） |
+| npm Trusted Publisher | 在 npmjs.com 为每个包配置 GitHub Actions 发布者：`eric8810` / `catcher` / `release.yml`，允许 `npm publish`；无需 Secret |
 | `CARGO_REGISTRY_TOKEN` | crates.io API token |
 | `GITHUB_TOKEN` | 自动提供，Release Please 使用 |
 | （OIDC） | pub.dev 使用 GitHub OIDC，无需额外 token |
@@ -238,8 +241,14 @@ chore: 杂项           → 不 bump
 
 ## 常见问题
 
-### Q: npm publish 返回 404
-**A**: 本地没有 npm 登录。通过 GitHub Actions 发布，不要本地手动 `pnpm publish`。
+### Q: npm 发布失败（404 / 401 / 403）
+**A**: npm 通过 Trusted Publisher（OIDC）发布，工作流不使用 token。按顺序排查：
+1. 该包在 npmjs.com 的 Trusted Publisher 是否为 `eric8810` / `catcher` / `release.yml`，并勾选允许直接 `npm publish`。需要配置的共 22 个：4 个 TS 包、2 个 napi 主包、16 个 napi 平台子包。
+2. 新建的发布者配置要在 2 天内完成一次成功发布，过期后删除重建。
+3. 发布 job 需要 `permissions: id-token: write`；npm CLI 先尝试 OIDC、再回退 token，检测到 npmrc 里有 token 时 `verify-npm-publish-env` 会给出提醒。
+
+### Q: 为什么 TS 包用 pnpm pack + npm publish
+**A**: 仓库锁定的 pnpm 10.15.1 不支持 OIDC。`pnpm pack` 把 `workspace:*` 转成真实版本，再由 npm CLI（>= 11.5.1，随 Node 24 安装）完成 OIDC 发布。
 
 ### Q: crates.io publish 失败 "already exists"
 **A**: 该版本已发布。检查版本号是否正确 bump。crates.io 不允许覆盖已发布版本。
