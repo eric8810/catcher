@@ -5,6 +5,13 @@
 - Add Swift Package Manager support for the Flutter iOS plugin: `ios/catcher_core/Package.swift` exposes `catcher_ffi.xcframework` as a binary target, so Flutter apps can link `catcher_core` without CocoaPods.
 - Build scripts and the pub.dev release workflow now also assemble `ios/catcher_core/catcher_ffi.xcframework` for SPM consumers.
 
+## [2.0.1](https://github.com/eric8810/catcher/compare/catcher_core-v2.0.0...catcher_core-v2.0.1) (2026-12-13)
+
+
+### Miscellaneous
+
+* **catcher_core:** Synchronize catcher versions
+
 ## [2.0.0](https://github.com/eric8810/catcher/compare/catcher_core-v0.5.0...catcher_core-v2.0.0) (2026-12-13)
 
 

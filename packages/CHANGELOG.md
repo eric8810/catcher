@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.1](https://github.com/eric8810/catcher/compare/catcher-rust-v2.0.0...catcher-rust-v2.0.1) (2026-12-13)
+
+
+### Miscellaneous
+
+* **catcher-rust:** Synchronize catcher versions
+
 ## [2.0.0](https://github.com/eric8810/catcher/compare/catcher-rust-v1.0.0...catcher-rust-v2.0.0) (2026-12-13)
 
 
