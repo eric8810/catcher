@@ -16,11 +16,42 @@ jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
+      # GITHUB_TOKEN 创建的 tag 不触发 push 事件（GitHub 平台限制），
+      # 发布由下面的 dispatch 步骤补触发（repository_dispatch 允许由
+      # GITHUB_TOKEN 触发），全程无需个人凭据。
       - uses: googleapis/release-please-action@v5
+        id: release
         with:
-          # GITHUB_TOKEN 创建的 tag 不触发 workflow（详见 AGENTS.md 方式二第 4 步）。
-          # 配置 RELEASE_PLEASE_TOKEN（个人 PAT）后，Release PR 合并产生的 tag
-          # 以个人身份推送，push 事件即可触发 release.yml 自动发布。
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+      - name: Dispatch release workflow for new publish tags
+        if: steps.release.outputs.releases_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head_sha="${{ github.sha }}"
+          tags="$(gh api "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name' \
+            | grep -E '^(catcher-rust-v|catcher_core-v)' || true)"
+          count=0
+          while read -r tag; do
+            [ -z "$tag" ] && continue
+            commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${tag}" --jq '.sha')"
+            if [ "$commit" != "$head_sha" ]; then
+              echo "skip $tag (points at $commit, not this merge)"
+              continue
+            fi
+            case "$tag" in
+              catcher-rust-v*) kind=rust ;;
+              catcher_core-v*) kind=core ;;
+              *) continue ;;
+            esac
+            echo "dispatching release for $tag (kind=$kind)"
+            gh api "repos/${GITHUB_REPOSITORY}/dispatches" \
+              -f event_type=release-published \
+              -f "client_payload[kind]=$kind" \
+              -f "client_payload[tag]=$tag"
+            count=$((count + 1))
+          done <<< "$tags"
+          echo "dispatched: $count"

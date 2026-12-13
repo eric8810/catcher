@@ -168,24 +168,20 @@ git push origin catcher_core-v0.2.3
 2. merge 到 master 后，Release Please 自动创建/更新 Release PR
    （标题 `chore: release master`，分支 `release-please--branches--master`）
 3. 审查 Release PR：所有发版单元版本一致，Cargo.toml 内部依赖的 `version` 行与版本一致
-4. 合并 Release PR → release-please 创建 tag + GitHub Release。
-   发布 workflow 是否自动触发取决于 release-please 用的凭据：
-   - 配置了 `RELEASE_PLEASE_TOKEN`（个人 PAT）：tag 由 PAT 创建，
-     push 事件触发 release.yml，npm / crates.io / pub.dev 自动发布
-   - 只有默认 `GITHUB_TOKEN`：其创建的 tag 不触发任何 workflow
-     （2.0.0 发版因此卡住），需用个人凭据手动重推两个发布 tag：
-     ```bash
-     git fetch origin --tags
-     git push origin :refs/tags/catcher-rust-vX.Y.Z :refs/tags/catcher_core-vX.Y.Z
-     git push origin refs/tags/catcher-rust-vX.Y.Z refs/tags/catcher_core-vX.Y.Z
-     ```
-     删 tag 会让 GitHub Release 变 draft，重推后用
-     `gh release edit <tag> --draft=false` 恢复
+4. 合并 Release PR → release-please 创建 tag + GitHub Release，随后自动触发发布：
+   GITHUB_TOKEN 打的 tag 不触发 push 事件（GitHub 平台限制），release-please.yml
+   末尾会检测指向本次合并的发布 tag 并发 repository_dispatch 补触发 release.yml：
+   `catcher-rust-vX.Y.Z` → npm + crates.io，`catcher_core-vX.Y.Z` → pub.dev。
+   全程无需个人凭据，无需手动操作。
+   兜底：dispatch 丢失时可手动重推两个发布 tag 补触发：
+   ```bash
+   git fetch origin --tags
+   git push origin :refs/tags/catcher-rust-vX.Y.Z :refs/tags/catcher_core-vX.Y.Z
+   git push origin refs/tags/catcher-rust-vX.Y.Z refs/tags/catcher_core-vX.Y.Z
+   ```
+   删 tag 会让 GitHub Release 变 draft，重推后用
+   `gh release edit <tag> --draft=false` 恢复
 5. 其余 tag（`catcher-core-v*` 等）只对应 GitHub Release，不触发发布
-
-配置 `RELEASE_PLEASE_TOKEN`（一次性）：GitHub → Settings → Developer settings →
-Fine-grained personal access token，仅授权本仓库，Contents 与 Pull requests 读写；
-然后 `gh secret set RELEASE_PLEASE_TOKEN --repo eric8810/catcher`。
 
 ### Commit Message 规范
 
