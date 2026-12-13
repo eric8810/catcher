@@ -1,10 +1,10 @@
 {
-  "packages": "1.0.0",
-  "packages/catcher-core-ts": "0.5.0",
-  "packages/catcher-http-ts": "0.5.0",
-  "packages/catcher-ws-ts": "0.5.0",
-  "packages/catcher-web": "0.5.0",
-  "packages/catcher-napi-http": "1.0.0",
-  "packages/catcher-napi-ws": "1.0.0",
-  "packages/catcher_core": "0.5.0"
+  "packages": "2.0.0",
+  "packages/catcher-core-ts": "2.0.0",
+  "packages/catcher-http-ts": "2.0.0",
+  "packages/catcher-ws-ts": "2.0.0",
+  "packages/catcher-web": "2.0.0",
+  "packages/catcher-napi-http": "2.0.0",
+  "packages/catcher-napi-ws": "2.0.0",
+  "packages/catcher_core": "2.0.0"
 }
