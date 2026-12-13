@@ -186,7 +186,7 @@ pub struct RedirectConfig {
 
 ```rust
 pub struct HttpRequest {
-    pub method: HttpMethod,  // Get, Post, Put, Delete, Patch, Propfind, Report
+    pub method: HttpMethod,  // GET, POST, PUT, DELETE, PATCH, PROPFIND, REPORT
     pub url: String,
     pub headers: HashMap<String, String>,
     pub body: Option<Vec<u8>>,
@@ -268,6 +268,9 @@ assert_eq!(resp.status, 207); // Multi-Status，body 为未解析的 DAV XML
   由调用方读回核对。412（Precondition Failed）以 `HttpError { status: 412 }`
   返回，调用方可区分。遇 421 时连接池仍会重建（返回 421 的连接被退役），
   原 421 结果原样返回。
+  注意：重定向跟随是客户端级配置且默认开启，跟随 3xx 时 reqwest 会把请求
+  重发到跳转目标（307/308 保持原方法，301/302/303 改为 GET），此标记约束
+  不到该重发；需要严格"只发出一次"时配合 `RedirectConfig { follow: false }`。
 - **`max_response_bytes: Option<u64>`** — 响应体字节预算。流式执行中累计接收
   超出预算时，传输层停止读取并断开连接（回调收到 `Error` 事件、方法返回错误），
   不需要先缓冲整个响应；非流式执行中超出预算返回错误而非截断 body。两种方式

@@ -84,6 +84,9 @@ export class WsClient {
 
   /** 同步请求关闭，等待 WS 管理器与转发退出；不等待共享 DNS 刷新或已排队回调。 */
   closeAndWait(code?: number, reason?: string): Promise<void> {
+    if (!this._raw.closeAndWait) {
+      throw new Error('closeAndWait() requires rebuilt native addon (cargo build)')
+    }
     return this._raw.closeAndWait(code ?? null, reason ?? null)
   }
 }

@@ -354,8 +354,9 @@ impl HttpTransport {
     /// （issue #41）：有副作用的请求只发出一次，由调用方读回核对后自行决定。
     /// 连接池仍会重建：返回 421 的连接被退役，调用方的后续请求走新连接。
     pub async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, CatcherError> {
-        let retry_request = request.clone();
         let no_auto_replay = request.no_auto_replay;
+        // 421 恢复重发需要原始请求；no_auto_replay 只发一次，克隆也省掉。
+        let retry_request = (!no_auto_replay).then(|| request.clone());
         let (_, result) = self
             .execute_with_token(
                 0,                                          // dummy request_id, not registered for cancel
@@ -378,7 +379,11 @@ impl HttpTransport {
         }
         self.metrics.increment_http_retries();
         let (_, retry_result) = self
-            .execute_with_token(0, tokio_util::sync::CancellationToken::new(), retry_request)
+            .execute_with_token(
+                0,
+                tokio_util::sync::CancellationToken::new(),
+                retry_request.expect("retry_request present when replay allowed"),
+            )
             .await;
         retry_result
     }
@@ -1153,6 +1158,94 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+
+        let error = transport
+            .execute(HttpRequest {
+                method: HttpMethod::PUT,
+                url: "/dav/res".into(),
+                no_auto_replay: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, CatcherError::HttpError { status: 421, .. }));
+        assert_eq!(transport.network_generation.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.metrics().http_retries, 0);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+    /// 同步上下文构造（napi 场景）走信号量并发路径：no_auto_replay 遇 421
+    /// 同样只发一次、连接池重建。
+    #[test]
+    fn misdirected_no_auto_replay_single_send_on_semaphore_path() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // wiremock 服务器在独立 runtime 中启动并保活；transport 在无运行时
+        // 上下文处构造，使 Handle::try_current() 失败，落到 Semaphore 路径。
+        let setup_rt = tokio::runtime::Runtime::new().unwrap();
+        let server = setup_rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .and(path("/dav/res"))
+                .respond_with(ResponseTemplate::new(421).set_body_string("misdirected"))
+                .mount(&server)
+                .await;
+            server
+        });
+
+        let transport = HttpTransport::new(HttpClientConfig {
+            base_url: server.uri(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(transport.priority_queue.is_none(), "test targets the semaphore path");
+        assert!(transport.concurrency_semaphore.is_some());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let error = rt
+            .block_on(async {
+                transport
+                    .execute(HttpRequest {
+                        method: HttpMethod::PUT,
+                        url: "/dav/res".into(),
+                        no_auto_replay: true,
+                        ..Default::default()
+                    })
+                    .await
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, CatcherError::HttpError { status: 421, .. }));
+        assert_eq!(transport.network_generation.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.metrics().http_retries, 0);
+        setup_rt.block_on(async {
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        });
+    }
+
+    /// max_concurrency: 0（直连路径，无队列无信号量）：no_auto_replay 遇 421
+    /// 同样只发一次、连接池重建。
+    #[tokio::test]
+    async fn misdirected_no_auto_replay_single_send_on_direct_path() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/dav/res"))
+            .respond_with(ResponseTemplate::new(421).set_body_string("misdirected"))
+            .mount(&server)
+            .await;
+
+        let transport = HttpTransport::new(HttpClientConfig {
+            base_url: server.uri(),
+            max_concurrency: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(transport.priority_queue.is_none(), "test targets the direct path");
+        assert!(transport.concurrency_semaphore.is_none());
 
         let error = transport
             .execute(HttpRequest {

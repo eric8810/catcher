@@ -83,7 +83,7 @@ impl JsWsClient {
             {
                 Ok((h, mut rx)) => {
                     let ws_handle = Arc::new(h);
-                    *handle_clone.lock().unwrap() = Some(ws_handle);
+                    *handle_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some(ws_handle);
 
                     loop {
                         let event = tokio::select! {
@@ -128,7 +128,7 @@ impl JsWsClient {
     /// Send a text message
     #[napi]
     pub fn send(&self, data: String) -> napi::Result<()> {
-        if let Some(ref h) = *self.handle.lock().unwrap() {
+        if let Some(ref h) = *self.handle.lock().unwrap_or_else(|e| e.into_inner()) {
             h.send_text(&data)
                 .map_err(|e| napi::Error::from_reason(e.to_string()))
         } else {
@@ -139,7 +139,7 @@ impl JsWsClient {
     /// Send a binary message
     #[napi]
     pub fn send_binary(&self, data: napi::bindgen_prelude::Buffer) -> napi::Result<()> {
-        if let Some(ref h) = *self.handle.lock().unwrap() {
+        if let Some(ref h) = *self.handle.lock().unwrap_or_else(|e| e.into_inner()) {
             h.send_binary(data.as_ref())
                 .map_err(|e| napi::Error::from_reason(e.to_string()))
         } else {
@@ -156,7 +156,7 @@ impl JsWsClient {
     /// is re-run, since the best endpoint may differ on the new network.
     #[napi]
     pub fn network_changed(&self) -> napi::Result<()> {
-        if let Some(ref h) = *self.handle.lock().unwrap() {
+        if let Some(ref h) = *self.handle.lock().unwrap_or_else(|e| e.into_inner()) {
             h.network_changed()
                 .map_err(|e| napi::Error::from_reason(e.to_string()))
         } else {
@@ -170,7 +170,7 @@ impl JsWsClient {
     #[napi]
     pub fn close(&self, code: Option<u16>, reason: Option<String>) -> napi::Result<()> {
         // 即使首次握手未结束，关闭意图也由 shutdown 保存。
-        if let Some(ref h) = *self.handle.lock().unwrap() {
+        if let Some(ref h) = *self.handle.lock().unwrap_or_else(|e| e.into_inner()) {
             h.close(
                 code.unwrap_or(1000),
                 &reason.unwrap_or_else(|| "normal".into()),
