@@ -7,8 +7,12 @@ license = "MIT"
 repository = "https://github.com/eric8810/catcher"
 
 [features]
-default = ["hickory-dns"]
+default = ["hickory-dns", "dns-over-tls", "dns-over-https"]
 hickory-dns = ["dep:hickory-resolver", "dep:hickory-proto", "dep:moka"]
+# DoT（DNS over TLS，rustls-ring 后端）；启用需 hickory-dns
+dns-over-tls = ["hickory-dns", "hickory-resolver/tls-ring"]
+# DoH（DNS over HTTPS，rustls-ring 后端）；隐含 dns-over-tls
+dns-over-https = ["dns-over-tls", "hickory-resolver/https-ring"]
 reqwest-resolver = ["dep:reqwest"]
 system-proxy = ["dep:proxy_cfg"]
 
@@ -17,6 +21,7 @@ catcher-core = { path = "../catcher-core", version = "2.0.0" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["net", "rt", "time", "macros"] }
 parking_lot = "0.12"
+futures-util = "0.3"
 hickory-resolver = { version = "0.25", optional = true, features = ["tokio"] }
 hickory-proto = { version = "0.25", optional = true }
 moka = { version = "0.12", optional = true, features = ["future"] }

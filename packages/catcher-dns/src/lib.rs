@@ -3,7 +3,12 @@
 //! 这个 crate 放置 HTTP 和 WebSocket 都会用到的 DNS 配置、缓存、
 //! host mapping 和旧缓存兜底逻辑，以及系统代理检测，避免业务协议包互相依赖。
 
+pub mod channels;
 pub mod proxy;
+
+pub use channels::{
+    DnsAccept, DnsChannelConfig, DnsProtocol, DnsRouteRule, DnsStrategy, DnsTrustClass,
+};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -43,6 +48,24 @@ pub struct DnsConfig {
     /// 读取系统 DNS 失败时是否退回 Hickory 默认 DNS。
     #[serde(alias = "fallbackToDefaultNameservers", default)]
     pub fallback_to_default_nameservers: bool,
+    /// 多通道配置（DNS-R1/R3/R4）。空 = 仅传统 nameservers/系统 NDNS 行为。
+    #[serde(default)]
+    pub channels: Vec<DnsChannelConfig>,
+    /// 通道组内查询策略：race（并发取最先成功）或 fallback（按序）。
+    #[serde(default)]
+    pub strategy: DnsStrategy,
+    /// race 策略的单组总超时，单位毫秒。
+    #[serde(alias = "raceTimeoutMs", default = "default_race_timeout_ms")]
+    pub race_timeout_ms: u64,
+    /// 域名路由规则（后缀匹配，最长后缀优先）。
+    #[serde(default)]
+    pub rules: Vec<DnsRouteRule>,
+    /// 未命中规则的域名接受策略。默认 prefer-trusted（可用性优先）。
+    #[serde(alias = "defaultAccept", default)]
+    pub default_accept: DnsAccept,
+    /// 对可疑解析结果做连接层探测。P2 实现，字段预留（默认关）。
+    #[serde(alias = "probeSuspicious", default)]
+    pub probe_suspicious: bool,
 }
 
 /// DNS 模式。
@@ -79,6 +102,10 @@ fn default_dns_stale_ttl() -> u32 {
     3600
 }
 
+fn default_race_timeout_ms() -> u64 {
+    800
+}
+
 impl Default for DnsConfig {
     fn default() -> Self {
         Self {
@@ -91,6 +118,12 @@ impl Default for DnsConfig {
             nameservers: Vec::new(),
             host_mapping: HashMap::new(),
             fallback_to_default_nameservers: false,
+            channels: Vec::new(),
+            strategy: DnsStrategy::default(),
+            race_timeout_ms: default_race_timeout_ms(),
+            rules: Vec::new(),
+            default_accept: DnsAccept::default(),
+            probe_suspicious: false,
         }
     }
 }
@@ -284,6 +317,8 @@ mod hickory_backend {
 
     #[derive(Clone, Debug)]
     pub(super) struct HickoryDnsResolver {
+        /// 多通道路由器（channels 配置非空时存在），接管全部解析
+        router: Option<crate::channels::ChannelRouter>,
         /// 底层解析器 — RwLock 包装以支持 network_changed() 热重建
         /// （重读系统 DNS 配置、重建绑定在新网络接口上的 socket）
         resolver: Arc<RwLock<TokioResolver>>,
@@ -302,7 +337,17 @@ mod hickory_backend {
 
     impl HickoryDnsResolver {
         pub(super) fn new(config: &DnsConfig) -> Result<Self, CatcherError> {
-            let resolver = build_inner_resolver(config)?;
+            let router = crate::channels::ChannelRouter::from_config(config)?;
+            let resolver = if router.is_some() {
+                // 路由器接管解析；legacy resolver 仅保留接口兼容，不参与查询
+                TokioResolver::builder_with_config(
+                    ResolverConfig::default(),
+                    TokioConnectionProvider::default(),
+                )
+                .build()
+            } else {
+                build_inner_resolver(config)?
+            };
             let total_ttl =
                 Duration::from_secs(config.cache_ttl_secs as u64 + config.stale_ttl_secs as u64);
             let cache = Cache::builder()
@@ -312,6 +357,7 @@ mod hickory_backend {
 
             Ok(Self {
                 resolver: Arc::new(RwLock::new(resolver)),
+                router,
                 config: config.clone(),
                 cache,
                 host_mapping: parse_host_mapping(&config.host_mapping)?,
@@ -347,7 +393,17 @@ mod hickory_backend {
         /// 的网络接口上。重建失败时保留旧解析器（缓存已清空），返回错误。
         pub(super) fn network_changed(&self) -> Result<(), CatcherError> {
             self.clear_cache();
-            let new_resolver = build_inner_resolver(&self.config)?;
+            if let Some(router) = &self.router {
+                router.rebuild();
+            }
+            let new_resolver = match self.router {
+                Some(_) => TokioResolver::builder_with_config(
+                    ResolverConfig::default(),
+                    TokioConnectionProvider::default(),
+                )
+                .build(),
+                None => build_inner_resolver(&self.config)?,
+            };
             *self.resolver.write() = new_resolver;
             Ok(())
         }
@@ -356,6 +412,13 @@ mod hickory_backend {
             &self,
             hostname: &str,
         ) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+            // 多通道路由器存在时接管解析（DNS-R1~R4）
+            if let Some(router) = &self.router {
+                return router
+                    .resolve(hostname)
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
+            }
             // 克隆出当前解析器（内部 Arc，克隆廉价），不跨 await 持锁
             let resolver = self.resolver.read().clone();
             let lookup = resolver
@@ -568,7 +631,7 @@ pub mod reqwest_resolver {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_stale_aware_resolver, DnsConfig, DnsMode, DnsResolver};
+    use super::{build_stale_aware_resolver, DnsAccept, DnsConfig, DnsMode, DnsProtocol, DnsResolver, DnsTrustClass};
     use std::collections::HashMap;
 
     #[test]
@@ -813,4 +876,39 @@ mod tests {
         let result = build_stale_aware_resolver(&config);
         assert!(result.is_err());
     }
+
+// ── DNS-R1~R4：多通道路由配置测试 ──
+
+#[test]
+fn dns_config_parses_channels_and_rules() {
+    let json = r##"{
+        "channels": [
+            {"name": "doh-main", "protocol": "doh", "addr": "104.16.249.249", "trust_class": "trusted", "serverName": "cloudflare-dns.com"},
+            {"name": "ndns", "protocol": "udp", "addr": "223.5.5.5", "trust_class": "untrusted"}
+        ],
+        "strategy": "race",
+        "raceTimeoutMs": 600,
+        "rules": [{"suffix": "corp.example.com", "channels": ["ndns"], "accept": "any"}],
+        "defaultAccept": "prefer_trusted"
+    }"##;
+    let config: DnsConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(config.channels.len(), 2);
+    assert_eq!(config.channels[0].protocol, DnsProtocol::Doh);
+    assert_eq!(config.channels[0].trust_class, DnsTrustClass::Trusted);
+    assert_eq!(config.channels[0].server_name.as_deref(), Some("cloudflare-dns.com"));
+    assert_eq!(config.race_timeout_ms, 600);
+    assert_eq!(config.rules.len(), 1);
+    assert_eq!(config.rules[0].channels.as_deref(), Some(&["ndns".to_string()][..]));
+    assert_eq!(config.default_accept, DnsAccept::PreferTrusted);
+}
+
+#[test]
+fn dns_config_channel_defaults_are_untrusted_prefer_trusted() {
+    let json = r#"{"channels": [{"name": "n", "protocol": "udp", "addr": "1.1.1.1"}]}"#;
+    let config: DnsConfig = serde_json::from_str(json).unwrap();
+    assert_eq!(config.channels[0].trust_class, DnsTrustClass::Untrusted);
+    assert_eq!(config.race_timeout_ms, 800);
+    assert_eq!(config.default_accept, DnsAccept::PreferTrusted);
+    assert!(!config.probe_suspicious);
+}
 }
