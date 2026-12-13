@@ -1,6 +1,6 @@
 [package]
 name = "catcher-napi-ws"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 description = "catcher WebSocket napi-rs Node.js native bindings"
 license = "MIT"
@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 lifecycle-test-hooks = ["catcher-ws/lifecycle-test-hooks"]
 
 [dependencies]
-catcher-ws = { path = "../catcher-ws", version = "1.0.0", features = ["rustls-tls", "system-proxy"] }
+catcher-ws = { path = "../catcher-ws", version = "2.0.0", features = ["rustls-tls", "system-proxy"] }
 napi = { version = "2", default-features = false, features = ["napi4", "tokio_rt", "serde-json"] }
 napi-derive = "2"
 serde_json = "1"
