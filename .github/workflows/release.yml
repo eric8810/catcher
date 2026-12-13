@@ -174,7 +174,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           echo "PATH=$HOME/.cargo/bin:$PATH" >> $GITHUB_ENV
-          echo "CARGO=$HOME/.cargo/bin/cargo" >> $GITHUB_ENV
+          echo "CARGO=$(command -v cargo)" >> $GITHUB_ENV
           which cargo
           cargo --version
       - name: Build native addon
@@ -265,7 +265,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           echo "PATH=$HOME/.cargo/bin:$PATH" >> $GITHUB_ENV
-          echo "CARGO=$HOME/.cargo/bin/cargo" >> $GITHUB_ENV
+          echo "CARGO=$(command -v cargo)" >> $GITHUB_ENV
           which cargo
           cargo --version
       - name: Build native addon

@@ -36,5 +36,9 @@
     "p-retry": "^6.0.0",
     "p-queue": "^8.0.0"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eric8810/catcher.git"
+  },
   "license": "MIT"
 }
