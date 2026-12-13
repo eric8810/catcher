@@ -72,6 +72,8 @@ pub enum DnsAccept {
     #[serde(alias = "prefer-trusted")]
     PreferTrusted,
     /// 无信任要求，全部通道并发竞速。
+    /// 注意：竞速不区分先后，健康冷却的降位语义在该策略下不生效
+    /// （失败仍计入统计）；需要冷却降位时使用 prefer-trusted。
     #[serde(alias = "any")]
     Any,
 }
@@ -124,8 +126,14 @@ pub enum DnsStrategy {
 /// 通道健康策略（DNS-R5）：连续失败进入冷却，冷却通道被排到阶梯末位；
 /// 全部通道冷却时不做降位（避免空阶梯）；冷却到期自动恢复优先级；
 /// 冷却通道在末位被调用成功后立即恢复。
+///
+/// 降位默认关闭（enabled 默认 false）：关闭时不改变解析顺序，
+/// 仅记录统计（DNS-R10 仍可用）。集成方按需显式开启。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DnsHealthPolicy {
+    /// 是否启用冷却降位。默认 false：保持既有解析顺序，仅记录统计。
+    #[serde(alias = "enabled", default)]
+    pub enabled: bool,
     /// 连续失败多少次进入冷却。0 = 关闭健康降位（永不冷却）。
     #[serde(alias = "failureThreshold", default = "default_health_failure_threshold")]
     pub failure_threshold: u32,
@@ -145,6 +153,7 @@ fn default_health_cooldown_ms() -> u64 {
 impl Default for DnsHealthPolicy {
     fn default() -> Self {
         Self {
+            enabled: false,
             failure_threshold: default_health_failure_threshold(),
             cooldown_ms: default_health_cooldown_ms(),
         }
@@ -177,7 +186,7 @@ fn is_cooling_entry(
     policy: &DnsHealthPolicy,
     now_ms: u64,
 ) -> bool {
-    if policy.failure_threshold == 0 {
+    if !policy.enabled || policy.failure_threshold == 0 {
         return false;
     }
     if consecutive_failures < policy.failure_threshold {
@@ -500,6 +509,10 @@ fn build_ladder_with_health(
     policy: &DnsHealthPolicy,
     now_ms: u64,
 ) -> Vec<Vec<Arc<dyn ChannelQuery>>> {
+    // 未启用（默认）时保持原阶梯，解析顺序不变
+    if !policy.enabled {
+        return groups.to_vec();
+    }
     let mut healthy_ladder = Vec::new();
     let mut cooling: Vec<Arc<dyn ChannelQuery>> = Vec::new();
     for group in groups {
@@ -1138,7 +1151,7 @@ mod tests {
     #[tokio::test]
     async fn cooling_channel_demoted_then_recovers() {
         // trusted 挂起 5s：race 组级超时 300ms 后计失败并回退 untrusted
-        let policy = DnsHealthPolicy { failure_threshold: 2, cooldown_ms: 300 };
+        let policy = DnsHealthPolicy { enabled: true, failure_threshold: 2, cooldown_ms: 300 };
         let router = build_router_with_policy(
             vec![
                 Stub::hanging("doh", DnsTrustClass::Trusted, 5_000),
@@ -1178,7 +1191,7 @@ mod tests {
     /// DNS-R5：冷却通道在末位被调用成功后立即恢复（consecutive 清零）。
     #[tokio::test]
     async fn cooldown_channel_recovers_after_success() {
-        let policy = DnsHealthPolicy { failure_threshold: 1, cooldown_ms: 200 };
+        let policy = DnsHealthPolicy { enabled: true, failure_threshold: 1, cooldown_ms: 200 };
         let flaky = FlakyStub::new("httpdns", DnsTrustClass::Opportunistic, 1, 1);
         let router = ChannelRouter::new(
             vec![flaky.clone(), Stub::ok("ndns", DnsTrustClass::Untrusted, 5)],
@@ -1209,7 +1222,7 @@ mod tests {
     /// DNS-R10：stats 暴露成功/失败计数与延迟。
     #[tokio::test]
     async fn stats_expose_success_and_failure_counts() {
-        let policy = DnsHealthPolicy { failure_threshold: 10, cooldown_ms: 0 };
+        let policy = DnsHealthPolicy { enabled: false, failure_threshold: 10, cooldown_ms: 0 };
         let router = build_router_with_policy(
             vec![Stub::failing("doh", DnsTrustClass::Trusted), Stub::ok("ndns", DnsTrustClass::Untrusted, 1)],
             vec![],
@@ -1225,6 +1238,59 @@ mod tests {
         assert_eq!((doh.failures, doh.successes), (1, 0));
         assert_eq!((ndns.successes, ndns.failures), (1, 0));
     }
+
+    /// enabled=false（默认）：健康降位关闭，第二次解析不会因冷却变快，
+    /// 两次都经历同样的 race 超时（行为与旧版本一致）。
+    #[tokio::test]
+    async fn health_disabled_keeps_original_ladder() {
+        let policy = DnsHealthPolicy {
+            enabled: false,
+            failure_threshold: 1,
+            cooldown_ms: 60_000,
+        };
+        let router = build_router_with_policy(
+            vec![Stub::hanging("doh", DnsTrustClass::Trusted, 5_000), Stub::ok("ndns", DnsTrustClass::Untrusted, 5)],
+            vec![],
+            DnsAccept::PreferTrusted,
+            DnsStrategy::Race,
+            300,
+            policy,
+        );
+        let started = std::time::Instant::now();
+        router.resolve("example.com").await.unwrap();
+        let first = started.elapsed();
+        let started = std::time::Instant::now();
+        router.resolve("example.com").await.unwrap();
+        let second = started.elapsed();
+        assert!(first.as_millis() >= 280 && second.as_millis() >= 280,
+            "disabled health must not change ladder: first={:?} second={:?}", first, second);
+    }
+
+    /// enabled=true：首次 race 超时后 doh 进入冷却，第二次解析不再等待它。
+    #[tokio::test]
+    async fn health_enabled_demotes_after_failures() {
+        let policy = DnsHealthPolicy {
+            enabled: true,
+            failure_threshold: 1,
+            cooldown_ms: 60_000,
+        };
+        let router = build_router_with_policy(
+            vec![Stub::hanging("doh", DnsTrustClass::Trusted, 5_000), Stub::ok("ndns", DnsTrustClass::Untrusted, 5)],
+            vec![],
+            DnsAccept::PreferTrusted,
+            DnsStrategy::Race,
+            300,
+            policy,
+        );
+        let started = std::time::Instant::now();
+        router.resolve("example.com").await.unwrap();
+        assert!(started.elapsed().as_millis() >= 280, "first resolve hits race timeout");
+        let started = std::time::Instant::now();
+        router.resolve("example.com").await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(150),
+            "cooled doh should be demoted, second resolve must be fast");
+    }
+
     #[test]
     fn duplicate_channel_names_rejected() {
         let channels: Vec<Arc<dyn ChannelQuery>> = vec![

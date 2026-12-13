@@ -69,6 +69,8 @@ pub struct DnsConfig {
     #[serde(alias = "defaultAccept", default)]
     pub default_accept: DnsAccept,
     /// 通道健康策略（DNS-R5）：连续失败进入冷却，冷却通道降位到阶梯末位。
+    /// 默认关闭（enabled=false，保持既有解析顺序，仅记录统计），
+    /// 显式开启（`{"health": {"enabled": true}}`）后生效。
     #[serde(default)]
     pub health: DnsHealthPolicy,
     /// 对可疑解析结果做连接层探测。P2 实现，字段预留（默认关）。
