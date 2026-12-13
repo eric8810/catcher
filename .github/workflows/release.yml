@@ -9,7 +9,11 @@ on:
         type: string
   push:
     tags:
+      # 手动统一版本 tag
       - 'v[0-9]+.[0-9]+.[0-9]+'
+      # Release PR 合并后 release-please 自动创建的 tag：
+      # catcher-rust → npm + crates.io，catcher_core → pub.dev
+      - 'catcher-rust-v[0-9]+.[0-9]+.[0-9]+'
       - 'catcher_core-v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
