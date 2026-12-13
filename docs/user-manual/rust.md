@@ -81,7 +81,7 @@ let resp = transport.post("/messages", Some(&body), Some(&headers)).await?;
 
 // 使用通用 execute
 let request = HttpRequest {
-    method: HttpMethod::Get,
+    method: HttpMethod::GET,
     url: "/channels".into(),
     headers: HashMap::new(),
     body: None,
