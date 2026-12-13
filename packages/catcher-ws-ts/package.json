@@ -53,5 +53,9 @@
     "vitest": "^2.0.0",
     "ws": "^8.18.0"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eric8810/catcher.git"
+  },
   "license": "MIT"
 }
