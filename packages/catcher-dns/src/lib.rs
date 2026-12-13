@@ -4,10 +4,15 @@
 //! host mapping 和旧缓存兜底逻辑，以及系统代理检测，避免业务协议包互相依赖。
 
 pub mod channels;
+#[cfg(feature = "netwatch")]
+pub mod net_watch;
+#[cfg(feature = "portal")]
+pub mod portal;
 pub mod proxy;
 
 pub use channels::{
-    DnsAccept, DnsChannelConfig, DnsProtocol, DnsRouteRule, DnsStrategy, DnsTrustClass,
+    DnsAccept, DnsChannelConfig, DnsHealthPolicy, DnsProtocol, DnsRouteRule, DnsStrategy,
+    DnsTrustClass,
 };
 
 use std::collections::HashMap;
@@ -63,6 +68,9 @@ pub struct DnsConfig {
     /// 未命中规则的域名接受策略。默认 prefer-trusted（可用性优先）。
     #[serde(alias = "defaultAccept", default)]
     pub default_accept: DnsAccept,
+    /// 通道健康策略（DNS-R5）：连续失败进入冷却，冷却通道降位到阶梯末位。
+    #[serde(default)]
+    pub health: DnsHealthPolicy,
     /// 对可疑解析结果做连接层探测。P2 实现，字段预留（默认关）。
     #[serde(alias = "probeSuspicious", default)]
     pub probe_suspicious: bool,
@@ -124,6 +132,7 @@ impl Default for DnsConfig {
             rules: Vec::new(),
             default_accept: DnsAccept::default(),
             probe_suspicious: false,
+            health: DnsHealthPolicy::default(),
         }
     }
 }
@@ -227,6 +236,29 @@ impl DnsResolver {
             }
         }
         Ok(())
+    }
+
+    /// 监听系统网卡/路由变化，自动执行 network_changed()
+    /// （需要 `netwatch` feature；DNS-R9/P1 自动感知）。
+    ///
+    /// 返回的句柄可用于显式停止；句柄被丢弃不会停止任务，
+    /// 建议持有到进程退出或在关闭流程中显式 stop()。
+    /// 事件会做 200ms 防抖合并，避免网络切换瞬间的风暴。
+    #[cfg(all(feature = "hickory-dns", feature = "netwatch"))]
+    pub async fn spawn_network_watch(
+        self: &Arc<Self>,
+    ) -> Result<net_watch::NetworkWatchHandle, CatcherError> {
+        net_watch::spawn(self.clone()).await
+    }
+
+    /// 各通道运行统计（DNS-R10 可观测性）：成功/失败计数、连续失败、
+    /// 冷却状态等。channels 未配置时为空。
+    #[cfg(feature = "hickory-dns")]
+    pub fn channel_stats(&self) -> Vec<channels::ChannelStat> {
+        match &self.inner {
+            DnsBackend::Hickory(inner) => inner.channel_stats(),
+            DnsBackend::Native { .. } => Vec::new(),
+        }
     }
 
     #[cfg(test)]
@@ -406,6 +438,14 @@ mod hickory_backend {
             };
             *self.resolver.write() = new_resolver;
             Ok(())
+        }
+
+        /// 各通道运行统计（DNS-R10）。
+        pub(super) fn channel_stats(&self) -> Vec<crate::channels::ChannelStat> {
+            match &self.router {
+                Some(router) => router.stats(),
+                None => Vec::new(),
+            }
         }
 
         async fn do_resolve(

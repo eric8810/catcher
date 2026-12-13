@@ -7,12 +7,15 @@
 //! - 组内查询：race（并发取最先成功，带总超时）或 fallback（按序）；
 //! - 阶梯末端（stale 缓存）由上层缓存逻辑强制保留，不在本模块。
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use catcher_core::CatcherError;
 use serde::{Deserialize, Serialize};
@@ -118,6 +121,165 @@ pub enum DnsStrategy {
     Fallback,
 }
 
+/// 通道健康策略（DNS-R5）：连续失败进入冷却，冷却通道被排到阶梯末位；
+/// 全部通道冷却时不做降位（避免空阶梯）；冷却到期自动恢复优先级；
+/// 冷却通道在末位被调用成功后立即恢复。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsHealthPolicy {
+    /// 连续失败多少次进入冷却。0 = 关闭健康降位（永不冷却）。
+    #[serde(alias = "failureThreshold", default = "default_health_failure_threshold")]
+    pub failure_threshold: u32,
+    /// 冷却时长（毫秒）。
+    #[serde(alias = "cooldownMs", default = "default_health_cooldown_ms")]
+    pub cooldown_ms: u64,
+}
+
+fn default_health_failure_threshold() -> u32 {
+    3
+}
+
+fn default_health_cooldown_ms() -> u64 {
+    30_000
+}
+
+impl Default for DnsHealthPolicy {
+    fn default() -> Self {
+        Self {
+            failure_threshold: default_health_failure_threshold(),
+            cooldown_ms: default_health_cooldown_ms(),
+        }
+    }
+}
+
+/// 单通道运行统计（DNS-R10 可观测性）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ChannelStat {
+    pub name: String,
+    pub trust_class: DnsTrustClass,
+    pub successes: u64,
+    pub failures: u64,
+    pub consecutive_failures: u32,
+    pub last_latency_us: Option<u64>,
+    pub in_cooldown: bool,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 无锁版冷却判定（stats 快照路径复用）。
+fn is_cooling_entry(
+    consecutive_failures: u32,
+    last_failure_epoch_ms: u64,
+    policy: &DnsHealthPolicy,
+    now_ms: u64,
+) -> bool {
+    if policy.failure_threshold == 0 {
+        return false;
+    }
+    if consecutive_failures < policy.failure_threshold {
+        return false;
+    }
+    let since = now_ms.saturating_sub(last_failure_epoch_ms);
+    since < policy.cooldown_ms
+}
+
+/// 各通道健康状态存储（router 克隆间共享）。
+#[derive(Clone, Default)]
+struct HealthStore {
+    entries: Arc<Mutex<HashMap<String, HealthEntry>>>,
+}
+
+#[derive(Default)]
+struct HealthEntry {
+    successes: AtomicU64,
+    failures: AtomicU64,
+    consecutive_failures: AtomicU32,
+    last_latency_us: AtomicU64,
+    last_failure_epoch_ms: AtomicU64,
+}
+
+impl HealthStore {
+    fn record(&self, name: &str, ok: bool, latency_us: u64, now_ms: u64) {
+        let mut entries = self.entries.lock();
+        let e = entries.entry(name.to_string()).or_default();
+        if ok {
+            e.successes.fetch_add(1, Ordering::Relaxed);
+            e.consecutive_failures.store(0, Ordering::Relaxed);
+        } else {
+            e.failures.fetch_add(1, Ordering::Relaxed);
+            e.consecutive_failures.fetch_add(1, Ordering::Relaxed);
+            e.last_failure_epoch_ms.store(now_ms, Ordering::Relaxed);
+        }
+        if latency_us > 0 {
+            e.last_latency_us.store(latency_us, Ordering::Relaxed);
+        }
+    }
+
+    fn is_cooling(&self, name: &str, policy: &DnsHealthPolicy, now_ms: u64) -> bool {
+        if policy.failure_threshold == 0 {
+            return false;
+        }
+        let entries = self.entries.lock();
+        let Some(e) = entries.get(name) else {
+            return false;
+        };
+        let consecutive = e.consecutive_failures.load(Ordering::Relaxed);
+        let last_failure = e.last_failure_epoch_ms.load(Ordering::Relaxed);
+        drop(entries);
+        is_cooling_entry(consecutive, last_failure, policy, now_ms)
+    }
+
+    fn stats(
+        &self,
+        channels: &[Arc<dyn ChannelQuery>],
+        policy: &DnsHealthPolicy,
+        now_ms: u64,
+    ) -> Vec<ChannelStat> {
+        // 一次性取快照后立刻释放锁；in_cooldown 判定不得在持锁状态下进行
+        // （is_cooling_entry 无锁，但保持单一加锁路径更直观）
+        let snapshot: HashMap<String, (u64, u64, u32, u64, u64)> = {
+            let entries = self.entries.lock();
+            entries
+                .iter()
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        (
+                            e.successes.load(Ordering::Relaxed),
+                            e.failures.load(Ordering::Relaxed),
+                            e.consecutive_failures.load(Ordering::Relaxed),
+                            e.last_failure_epoch_ms.load(Ordering::Relaxed),
+                            e.last_latency_us.load(Ordering::Relaxed),
+                        ),
+                    )
+                })
+                .collect()
+        };
+        channels
+            .iter()
+            .map(|c| {
+                let (successes, failures, consecutive_failures, last_failure_ms, latency_us) =
+                    snapshot.get(c.name()).copied().unwrap_or((0, 0, 0, 0, 0));
+                let in_cooldown =
+                    is_cooling_entry(consecutive_failures, last_failure_ms, policy, now_ms);
+                ChannelStat {
+                    in_cooldown,
+                    trust_class: c.trust_class(),
+                    name: c.name().to_string(),
+                    successes,
+                    failures,
+                    consecutive_failures,
+                    last_latency_us: if latency_us == 0 { None } else { Some(latency_us) },
+                }
+            })
+            .collect()
+    }
+}
+
 // ── 通道抽象 ──
 
 /// 单通道查询抽象。生产实现基于 hickory resolver，测试可注入 stub。
@@ -143,6 +305,8 @@ pub struct ChannelRouter {
     default_accept: DnsAccept,
     strategy: DnsStrategy,
     race_timeout: Duration,
+    health: DnsHealthPolicy,
+    health_store: HealthStore,
     success_count: AtomicU64,
     failure_count: AtomicU64,
 }
@@ -155,6 +319,8 @@ impl Clone for ChannelRouter {
             default_accept: self.default_accept,
             strategy: self.strategy,
             race_timeout: self.race_timeout,
+            health: self.health.clone(),
+            health_store: self.health_store.clone(),
             success_count: AtomicU64::new(0),
             failure_count: AtomicU64::new(0),
         }
@@ -167,6 +333,7 @@ impl std::fmt::Debug for ChannelRouter {
             .field("channels", &self.channel_names())
             .field("default_accept", &self.default_accept)
             .field("strategy", &self.strategy)
+            .field("health", &self.health)
             .finish()
     }
 }
@@ -179,6 +346,7 @@ impl ChannelRouter {
         default_accept: DnsAccept,
         strategy: DnsStrategy,
         race_timeout_ms: u64,
+        health: DnsHealthPolicy,
     ) -> Result<Self, CatcherError> {
         let mut seen = std::collections::HashSet::new();
         for ch in &channels {
@@ -195,9 +363,17 @@ impl ChannelRouter {
             default_accept,
             strategy,
             race_timeout: Duration::from_millis(race_timeout_ms),
+            health,
+            health_store: HealthStore::default(),
             success_count: AtomicU64::new(0),
             failure_count: AtomicU64::new(0),
         })
+    }
+
+    /// 各通道运行统计（DNS-R10）。
+    pub fn stats(&self) -> Vec<ChannelStat> {
+        self.health_store
+            .stats(&self.channels, &self.health, now_epoch_ms())
     }
 
     /// 解析主机名：规则匹配 → 信任阶梯 → 组内策略。
@@ -228,11 +404,14 @@ impl ChannelRouter {
             });
         }
 
+        // DNS-R5：冷却中的通道降位到阶梯末位；全部冷却时保持原阶梯
+        let ladder = build_ladder_with_health(&groups, &self.health_store, &self.health, now_epoch_ms());
+
         let mut errors: Vec<String> = Vec::new();
-        for group in &groups {
+        for group in &ladder {
             let outcome = match self.strategy {
-                DnsStrategy::Race => race_group(group, host, self.race_timeout).await,
-                DnsStrategy::Fallback => fallback_group(group, host).await,
+                DnsStrategy::Race => race_group(group, host, self.race_timeout, &self.health_store).await,
+                DnsStrategy::Fallback => fallback_group(group, host, &self.health_store).await,
             };
             match outcome {
                 Ok(addrs) => {
@@ -313,17 +492,55 @@ fn accept_groups(
     }
 }
 
+/// DNS-R5：健康通道保持阶梯位置，冷却中的通道降位到阶梯末位；
+/// 全部通道冷却时保持原阶梯（避免空阶梯死锁）。
+fn build_ladder_with_health(
+    groups: &[Vec<Arc<dyn ChannelQuery>>],
+    health: &HealthStore,
+    policy: &DnsHealthPolicy,
+    now_ms: u64,
+) -> Vec<Vec<Arc<dyn ChannelQuery>>> {
+    let mut healthy_ladder = Vec::new();
+    let mut cooling: Vec<Arc<dyn ChannelQuery>> = Vec::new();
+    for group in groups {
+        let mut h = Vec::new();
+        let mut c = Vec::new();
+        for ch in group {
+            if health.is_cooling(ch.name(), policy, now_ms) {
+                c.push(ch.clone());
+            } else {
+                h.push(ch.clone());
+            }
+        }
+        if !h.is_empty() {
+            healthy_ladder.push(h);
+        }
+        cooling.extend(c);
+    }
+    if healthy_ladder.is_empty() {
+        return groups.to_vec();
+    }
+    if !cooling.is_empty() {
+        healthy_ladder.push(cooling);
+    }
+    healthy_ladder
+}
+
 /// 组内并发竞速：取最先成功（非空地址）的通道；组级总超时后返回失败。
+/// 每次查询结果（成功/失败/超时未完成）记入通道健康（DNS-R5）。
 async fn race_group(
     channels: &[Arc<dyn ChannelQuery>],
     host: &str,
     timeout: Duration,
+    health: &HealthStore,
 ) -> Result<Vec<SocketAddr>, String> {
     if channels.is_empty() {
         return Err("empty channel group".to_string());
     }
     let owned = host.to_string();
-    type RaceFuture = Pin<Box<dyn Future<Output = (String, Result<Vec<SocketAddr>, String>)> + Send>>;
+    let now = now_epoch_ms();
+    type RaceFuture =
+        Pin<Box<dyn Future<Output = (String, Result<Vec<SocketAddr>, String>, u64)> + Send>>;
     let futures: Vec<RaceFuture> =
         channels
             .iter()
@@ -331,8 +548,10 @@ async fn race_group(
                 let c = c.clone();
                 let host = owned.clone();
                 Box::pin(async move {
+                    let started = std::time::Instant::now();
                     let r = c.query(&host).await;
-                    (c.name().to_string(), r)
+                    let latency_us = started.elapsed().as_micros() as u64;
+                    (c.name().to_string(), r, latency_us)
                 })
             })
             .collect();
@@ -344,39 +563,63 @@ async fn race_group(
             if remaining.is_empty() {
                 return Err(format!("all channels failed: {}", errors.join("; ")));
             }
-            let (name_result, _, rest) = futures_util::future::select_all(remaining).await;
+            let ((name, outcome, latency_us), _, rest) =
+                futures_util::future::select_all(remaining).await;
             remaining = rest;
-            match name_result.1 {
+            match outcome {
                 Ok(addrs) if !addrs.is_empty() => {
+                    health.record(&name, true, latency_us, now);
                     return Ok(addrs);
                 }
-                Ok(_) => errors.push(format!("{}: empty answer", name_result.0)),
-                Err(e) => errors.push(format!("{}: {e}", name_result.0)),
+                Ok(_) => {
+                    health.record(&name, false, latency_us, now);
+                    errors.push(format!("{}: empty answer", name));
+                }
+                Err(e) => {
+                    health.record(&name, false, latency_us, now);
+                    errors.push(format!("{}: {e}", name));
+                }
             }
         }
     };
-    tokio::time::timeout(timeout, attempt)
-        .await
-        .unwrap_or_else(|_| {
+    match tokio::time::timeout(timeout, attempt).await {
+        Ok(result) => result,
+        Err(_) => {
+            // 组级超时：所有未完成的通道各计一次失败（DNS-R5 冷却依据）
+            for c in channels {
+                health.record(c.name(), false, 0, now_epoch_ms());
+            }
             Err(format!(
                 "race timeout after {}ms across {} channels",
                 timeout.as_millis(),
                 channels.len()
             ))
-        })
+        }
+    }
 }
 
 /// 组内按序尝试：第一个成功者返回。
 async fn fallback_group(
     channels: &[Arc<dyn ChannelQuery>],
     host: &str,
+    health: &HealthStore,
 ) -> Result<Vec<SocketAddr>, String> {
     let mut errors = Vec::new();
     for c in channels {
+        let started = std::time::Instant::now();
         match c.query(host).await {
-            Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
-            Ok(_) => errors.push(format!("{}: empty answer", c.name())),
-            Err(e) => errors.push(format!("{}: {e}", c.name())),
+            Ok(addrs) if !addrs.is_empty() => {
+                health.record(c.name(), true, started.elapsed().as_micros() as u64, now_epoch_ms());
+                return Ok(addrs);
+            }
+            Ok(_) => {
+                health.record(c.name(), false, started.elapsed().as_micros() as u64, now_epoch_ms());
+                errors.push(format!("{}: empty answer", c.name()));
+            }
+            Err(e) => {
+                health.record(c.name(), false, started.elapsed().as_micros() as u64, now_epoch_ms());
+                errors.push(format!("{}: {e}", c.name()));
+            }
         }
     }
     Err(format!("all channels failed: {}", errors.join("; ")))
@@ -662,6 +905,7 @@ pub mod hickory_channel {
                 config.default_accept,
                 config.strategy,
                 config.race_timeout_ms,
+                config.health.clone(),
             )?))
         }
     }
@@ -719,7 +963,63 @@ mod tests {
         strategy: DnsStrategy,
         timeout_ms: u64,
     ) -> ChannelRouter {
-        ChannelRouter::new(channels, rules, accept, strategy, timeout_ms).unwrap()
+        build_router_with_policy(channels, rules, accept, strategy, timeout_ms, DnsHealthPolicy::default())
+    }
+
+    fn build_router_with_policy(
+        channels: Vec<Arc<dyn ChannelQuery>>,
+        rules: Vec<DnsRouteRule>,
+        accept: DnsAccept,
+        strategy: DnsStrategy,
+        timeout_ms: u64,
+        health: DnsHealthPolicy,
+    ) -> ChannelRouter {
+        ChannelRouter::new(channels, rules, accept, strategy, timeout_ms, health).unwrap()
+    }
+
+    /// 前 `fail_first_n` 次失败、之后成功的通道（验证冷却到期自动恢复）。
+    struct FlakyStub {
+        name: String,
+        trust: DnsTrustClass,
+        fail_first_n: u32,
+        delay_ms: u64,
+        calls: AtomicU32,
+    }
+
+    impl FlakyStub {
+        fn new(name: &str, trust: DnsTrustClass, fail_first_n: u32, delay_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.into(),
+                trust,
+                fail_first_n,
+                delay_ms,
+                calls: AtomicU32::new(0),
+            })
+        }
+    }
+
+    impl ChannelQuery for FlakyStub {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn trust_class(&self) -> DnsTrustClass {
+            self.trust
+        }
+
+        fn query<'a>(
+            &'a self,
+            _host: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, String>> + Send + 'a>> {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+                if n < self.fail_first_n {
+                    return Err(format!("{}: flaky failure #{n}", self.name));
+                }
+                Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+            })
+        }
     }
 
     #[tokio::test]
@@ -832,13 +1132,106 @@ mod tests {
         router.resolve("example.com").await.unwrap();
     }
 
+
+    /// DNS-R5：连续失败达到阈值后通道进入冷却，被降位到阶梯末位，
+    /// 健康通道优先；冷却到期后自动恢复。
+    #[tokio::test]
+    async fn cooling_channel_demoted_then_recovers() {
+        // trusted 挂起 5s：race 组级超时 300ms 后计失败并回退 untrusted
+        let policy = DnsHealthPolicy { failure_threshold: 2, cooldown_ms: 300 };
+        let router = build_router_with_policy(
+            vec![
+                Stub::hanging("doh", DnsTrustClass::Trusted, 5_000),
+                Stub::ok("httpdns", DnsTrustClass::Opportunistic, 5),
+                Stub::ok("ndns", DnsTrustClass::Untrusted, 5),
+            ],
+            vec![],
+            DnsAccept::PreferTrusted,
+            DnsStrategy::Race,
+            300,
+            policy.clone(),
+        );
+
+        // 前两次解析：trusted 组 race 超时（300ms）→ 回退
+        for _ in 0..2 {
+            router.resolve("example.com").await.unwrap();
+        }
+        let stats = router.stats();
+        let doh_stat = stats.iter().find(|s| s.name == "doh").unwrap();
+        assert!(doh_stat.in_cooldown, "two failures should trigger cooldown");
+
+        // 冷却期内第三次解析不再等 trusted（应远快于 race 超时 300ms）
+        let started = std::time::Instant::now();
+        router.resolve("example.com").await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(280),
+            "cooled trusted channel should be demoted to ladder tail",
+        );
+
+        // 冷却到期（300ms）后自动恢复优先级
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let stats = router.stats();
+        let doh_stat = stats.iter().find(|s| s.name == "doh").unwrap();
+        assert!(!doh_stat.in_cooldown, "cooldown should expire automatically");
+    }
+
+    /// DNS-R5：冷却通道在末位被调用成功后立即恢复（consecutive 清零）。
+    #[tokio::test]
+    async fn cooldown_channel_recovers_after_success() {
+        let policy = DnsHealthPolicy { failure_threshold: 1, cooldown_ms: 200 };
+        let flaky = FlakyStub::new("httpdns", DnsTrustClass::Opportunistic, 1, 1);
+        let router = ChannelRouter::new(
+            vec![flaky.clone(), Stub::ok("ndns", DnsTrustClass::Untrusted, 5)],
+            vec![],
+            DnsAccept::PreferTrusted,
+            DnsStrategy::Race,
+            500,
+            policy.clone(),
+        )
+        .unwrap();
+
+        // 第一次：httpdns 失败（flaky）→ ndns 成功，httpdns 进入冷却
+        router.resolve("example.com").await.unwrap();
+        let stats = router.stats();
+        let s = stats.iter().find(|s| s.name == "httpdns").unwrap();
+        assert_eq!(s.consecutive_failures, 1);
+        assert!(s.in_cooldown);
+
+        // 冷却到期后（200ms）httpdns 恢复成功 → consecutive 清零，退出冷却
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        router.resolve("example.com").await.unwrap();
+        let stats = router.stats();
+        let s = stats.iter().find(|s| s.name == "httpdns").unwrap();
+        assert_eq!(s.consecutive_failures, 0);
+        assert!(!s.in_cooldown);
+    }
+
+    /// DNS-R10：stats 暴露成功/失败计数与延迟。
+    #[tokio::test]
+    async fn stats_expose_success_and_failure_counts() {
+        let policy = DnsHealthPolicy { failure_threshold: 10, cooldown_ms: 0 };
+        let router = build_router_with_policy(
+            vec![Stub::failing("doh", DnsTrustClass::Trusted), Stub::ok("ndns", DnsTrustClass::Untrusted, 1)],
+            vec![],
+            DnsAccept::PreferTrusted,
+            DnsStrategy::Race,
+            500,
+            policy,
+        );
+        router.resolve("example.com").await.unwrap();
+        let stats = router.stats();
+        let doh = stats.iter().find(|s| s.name == "doh").unwrap();
+        let ndns = stats.iter().find(|s| s.name == "ndns").unwrap();
+        assert_eq!((doh.failures, doh.successes), (1, 0));
+        assert_eq!((ndns.successes, ndns.failures), (1, 0));
+    }
     #[test]
     fn duplicate_channel_names_rejected() {
         let channels: Vec<Arc<dyn ChannelQuery>> = vec![
             Stub::ok("a", DnsTrustClass::Trusted, 0),
             Stub::ok("a", DnsTrustClass::Untrusted, 0),
         ];
-        assert!(ChannelRouter::new(channels, vec![], DnsAccept::PreferTrusted, DnsStrategy::Race, 100).is_err());
+        assert!(ChannelRouter::new(channels, vec![], DnsAccept::PreferTrusted, DnsStrategy::Race, 100, DnsHealthPolicy::default()).is_err());
     }
 
     #[cfg(all(feature = "dns-over-tls", feature = "dns-over-https"))]
