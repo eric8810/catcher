@@ -127,7 +127,7 @@ default_accept = "prefer-trusted"
 | P0 | DNS-R1 多协议通道（UDP/DoT/DoH 先行，DoQ 后置） | R3 降级阶梯与一切策略的载体；hickory 开箱即得 | survey §1.2 hickory |
 | P0 | DNS-R2 race/fallback + DNS-R3 可配置阶梯 | 信任模型是配置项（出厂默认=可用性优先）；阶梯与域名策略是所有场景的载体 | dnsproxy 并行查询语义 |
 | P0 | DNS-R4 域名路由规则 | infra 库必然遇到内网域名（E4），缺它 DoH 会破坏用户环境 | mosdns 分流 + Firefox TRR 语义 |
-| P1 | DNS-R5 通道健康探测 | 降级阶梯的自动化前提；无它降级靠全局超时，慢 | dnsproxy/SmartDNS |
+| P1 | DNS-R5 通道健康探测（已实现） | 降级阶梯的自动化前提；无它降级靠全局超时，慢。实现说明：**降位默认关闭**（health.enabled=false，保持既有解析顺序，统计仍记录），显式开启才生效；race 组级超时计入连续失败 | dnsproxy/SmartDNS |
 | P1 | DNS-R8 captive portal 检测 | E5 场景没有它重试风暴不可控；改动小 | RFC 8910/8908 |
 | P1 | DNS-R10 可观测性 | infra 定位（用户决策 1）排障刚需 | — |
 | P2 | DNS-R6 HTTPDNS provider trait | 用户决策 3 已定（协议兼容可自建）；DoH 通道成熟后再加，避免两条新链路同时上 | 阿里云 C SDK 协议 |
