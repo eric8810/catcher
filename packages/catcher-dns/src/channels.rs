@@ -323,10 +323,11 @@ async fn race_group(
         return Err("empty channel group".to_string());
     }
     let owned = host.to_string();
-    let futures: Vec<Pin<Box<dyn Future<Output = (String, Result<Vec<SocketAddr>, String>)> + Send>>> =
+    type RaceFuture = Pin<Box<dyn Future<Output = (String, Result<Vec<SocketAddr>, String>)> + Send>>;
+    let futures: Vec<RaceFuture> =
         channels
             .iter()
-            .map(|c| -> Pin<Box<dyn Future<Output = (String, Result<Vec<SocketAddr>, String>)> + Send>> {
+            .map(|c| -> RaceFuture {
                 let c = c.clone();
                 let host = owned.clone();
                 Box::pin(async move {

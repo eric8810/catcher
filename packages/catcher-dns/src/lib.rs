@@ -911,8 +911,4 @@ fn dns_config_channel_defaults_are_untrusted_prefer_trusted() {
     assert_eq!(config.default_accept, DnsAccept::PreferTrusted);
     assert!(!config.probe_suspicious);
 }
-
-fn parse_channels_config(json: &str) -> DnsConfig {
-    serde_json::from_str(json).unwrap()
-}
 }
