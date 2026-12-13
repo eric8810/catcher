@@ -2,8 +2,38 @@
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "release-type": "node",
   "include-v-in-tag": true,
-  "plugins": ["node-workspace"],
+  "plugins": [
+    "node-workspace",
+    {
+      "type": "linked-versions",
+      "groupName": "catcher",
+      "components": [
+        "catcher-rust",
+        "catcher-core",
+        "catcher-http",
+        "catcher-ws",
+        "catcher-web",
+        "catcher-napi-http",
+        "catcher-napi-ws",
+        "catcher_core"
+      ]
+    }
+  ],
   "packages": {
+    "packages": {
+      "release-type": "rust",
+      "package-name": "catcher",
+      "component": "catcher-rust",
+      "exclude-paths": [
+        "packages/catcher-core-ts",
+        "packages/catcher-http-ts",
+        "packages/catcher-ws-ts",
+        "packages/catcher-web",
+        "packages/catcher_core",
+        "packages/catcher-napi-http/ts",
+        "packages/catcher-napi-ws/ts"
+      ]
+    },
     "packages/catcher-core-ts": {
       "package-name": "@eric8810/catcher-core"
     },
@@ -21,30 +51,6 @@
     },
     "packages/catcher-napi-ws": {
       "package-name": "@eric8810/catcher-napi-ws"
-    },
-    "packages/catcher-core": {
-      "package-name": "catcher-core",
-      "release-type": "rust"
-    },
-    "packages/catcher-dns": {
-      "package-name": "catcher-dns",
-      "release-type": "rust"
-    },
-    "packages/catcher-http": {
-      "package-name": "catcher-http",
-      "release-type": "rust"
-    },
-    "packages/catcher-ws": {
-      "package-name": "catcher-ws",
-      "release-type": "rust"
-    },
-    "packages/catcher-ffi": {
-      "package-name": "catcher-ffi",
-      "release-type": "rust"
-    },
-    "packages/catcher-uniffi": {
-      "package-name": "catcher-uniffi",
-      "release-type": "rust"
     },
     "packages/catcher_core": {
       "package-name": "catcher_core",

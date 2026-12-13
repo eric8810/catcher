@@ -22,7 +22,10 @@ catcher 是一个跨平台网络韧性库，包含以下包：
 | Rust WS | `catcher-ws` | crates.io | `packages/catcher-ws/` |
 | Rust FFI | `catcher-ffi` | crates.io | `packages/catcher-ffi/` |
 | Rust UniFFI | `catcher-uniffi` | crates.io | `packages/catcher-uniffi/` |
+| Rust DNS | `catcher-dns` | crates.io | `packages/catcher-dns/` |
 | Dart FFI | `catcher_core` | pub.dev | `packages/catcher_core/` |
+
+> Rust 侧把 `packages/` 整个工作区当作**一个发版单元**（含 `catcher-dns`、测试辅助 crate 与根 crate `catcher`），见下文「Release Please」。
 
 ---
 
@@ -36,10 +39,10 @@ catcher 是一个跨平台网络韧性库，包含以下包：
 
 | 文件格式 | 文件 | 说明 |
 |---------|------|------|
-| `Cargo.toml` | 7 个 Rust crate | `version = "X.Y.Z"` + 依赖中的 `version = "X.Y.Z"` |
+| `Cargo.toml` | Rust 工作区全部成员 crate（含根 crate `catcher`） | `version = "X.Y.Z"` + 依赖中的 `version = "X.Y.Z"` |
 | `package.json` | 6 个 TS 包 | `"version": "X.Y.Z"` |
 | `pubspec.yaml` | 1 个 Dart 包 | `version: X.Y.Z` |
-| `.release-please-manifest.json` | 根目录 | 所有 11 个包的版本声明 |
+| `.release-please-manifest.json` | 根目录 | 所有发版单元的版本声明（Rust 工作区记为 `packages`） |
 
 ### Rust `Cargo.toml` 版本位置
 
@@ -76,18 +79,21 @@ catcher-core → catcher-http / catcher-ws → catcher-ffi / catcher-uniffi / ca
 
 **流程**：
 - 根据 conventional commits 自动创建 Release PR
-- Release PR 合并后自动创建 GitHub Release + tag
-- 支持多包：`node-workspace` 插件管理 TS 包，`rust` release-type 管理 Rust crate
+- `linked-versions` 插件把全部发版单元对齐到同一版本（取组内最高版本）
+- Rust 侧以 `packages/` 为单个 `rust` 发版单元：全部成员 crate 的 `[package] version`、
+  内部依赖 `version` 与 `packages/Cargo.lock` 在同一个 PR 内自动同步。
+  Rust 的 CHANGELOG 为 `packages/CHANGELOG.md`；逐 crate 的 `CHANGELOG.md` 保留历史内容，不再自动更新
+- `node-workspace` 插件管理 TS 包之间的依赖版本
 
 ### 3. Release（发布）
 
-**触发条件**：推送 tag `v*` 或 `catcher_core-v*`
+**触发条件**：推送 tag `v*`（手动）、`catcher-rust-v*` 或 `catcher_core-v*`（Release PR 合并后自动创建）
 
 **文件**：`.github/workflows/release.yml`
 
 **两个发布通道**：
 
-#### 通道 A：`v*` tag → npm + crates.io
+#### 通道 A：`v*` / `catcher-rust-v*` tag → npm + crates.io
 
 | Job | 发布目标 | 说明 |
 |-----|---------|------|
@@ -96,7 +102,7 @@ catcher-core → catcher-http / catcher-ws → catcher-ffi / catcher-uniffi / ca
 | `publish-napi-http` | npm (napi-http 跨平台) | 8 个 target 构建 `.node` 文件 + 子包分发 |
 | `publish-napi-ws` | npm (napi-ws 跨平台) | 8 个 target 构建 `.node` 文件 + 子包分发 |
 | `publish-napi-assemble` | npm (napi 组装发布) | `napi create-npm-dir` + `napi prepublish`（发布子包）+ `npm publish`（主包） |
-| `publish-rust` | crates.io (5 个 Rust crate) | 按依赖顺序 `cargo publish` |
+| `publish-rust` | crates.io (6 个 Rust crate) | 按依赖顺序 `cargo publish` |
 
 #### 通道 B：`catcher_core-v*` tag → pub.dev
 
@@ -126,7 +132,7 @@ npm 与 pub.dev 都通过 OIDC 发布，工作流不使用 npm token。已在注
 git status
 
 # 2. 更新所有版本号（见上方文件清单）
-#    - 7 个 Cargo.toml (自身 + 依赖引用)
+#    - Rust 工作区全部成员的 Cargo.toml (自身 + 依赖引用)
 #    - 6 个 package.json
 #    - 1 个 pubspec.yaml
 #    - 1 个 .release-please-manifest.json
@@ -159,10 +165,12 @@ git push origin catcher_core-v0.2.3
    - `feat: 新增 SSE FFI 符号` → 自动 bump MINOR
    - `fix: 修复重连超时问题` → 自动 bump PATCH
    - `feat!: 重构 API 接口` → 自动 bump MAJOR
-2. merge 到 master 后，Release Please 自动创建 Release PR
-3. 审查 Release PR 中的 CHANGELOG 和版本号
-4. 合并 Release PR → 自动创建 tag + GitHub Release
-5. tag 推送触发 `release.yml` 发布到各注册表
+2. merge 到 master 后，Release Please 自动创建/更新 Release PR
+   （标题 `chore: release master`，分支 `release-please--branches--master`）
+3. 审查 Release PR：所有发版单元版本一致，Cargo.toml 内部依赖的 `version` 行与版本一致
+4. 合并 Release PR → 自动创建 tag + GitHub Release：
+   `catcher-rust-vX.Y.Z` 触发 npm + crates.io，`catcher_core-vX.Y.Z` 触发 pub.dev
+5. 其余 tag（`catcher-core-v*` 等）只对应 GitHub Release，不触发发布
 
 ### Commit Message 规范
 
@@ -263,7 +271,10 @@ chore: 杂项           → 不 bump
 **A**: napi 包需要 Rust toolchain + 目标平台 target。检查 `Cargo.toml` 中的 `crate-type = ["cdylib"]` 配置。跨平台构建矩阵（8 个）：linux-x64-gnu / linux-x64-musl / linux-arm64-gnu / linux-arm64-musl / darwin-x64 / darwin-arm64 / win32-x64-msvc / win32-arm64-msvc。ARM64 Linux 使用 zig 交叉编译。
 
 ### Q: Cargo.lock 冲突
-**A**: 版本 bump 后需在 `packages/` 目录下运行 `cargo check` 或 `cargo generate-lockfile` 更新 Cargo.lock，然后提交。
+**A**: Release PR 会自动同步 `packages/Cargo.lock`。手动 bump 版本后需在 `packages/` 目录下运行 `cargo check` 或 `cargo generate-lockfile` 更新 Cargo.lock，然后提交。
+
+### Q: Release PR 里的 Rust 版本或依赖 version 行不对齐
+**A**: 检查 `release-please-config.json` 中 `packages` 这个 `rust` 发版单元是否仍在，以及 `packages/Cargo.toml` 是否带有 `[package]`（release-please 的 Rust 策略会改写根清单，虚拟清单会抛错）。
 
 ### Q: clippy 报重复代码警告
 **A**: 检查是否在多个 crate 中定义了相同函数。公共 helper 应抽取到 `catcher-core`。参考 RUST_STYLE_GUIDE.md。

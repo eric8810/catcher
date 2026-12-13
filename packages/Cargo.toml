@@ -1,3 +1,16 @@
+# 工作区根 crate：仅承载统一发版版本（release-please 以本目录为单个 Rust 发版单元）。
+# 不发布、不导出 API。
+[package]
+name = "catcher"
+version = "1.0.0"
+edition = "2021"
+description = "Catcher Rust workspace root — carries the unified release version"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
 [workspace]
 resolver = "2"
 members = [
