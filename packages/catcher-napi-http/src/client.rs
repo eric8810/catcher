@@ -275,6 +275,8 @@ impl JsHttpClient {
             timeout_ms,
             priority: catcher_core::types::observability::Priority::Normal,
             multipart: None,
+            no_auto_replay: false,
+            max_response_bytes: None,
         };
 
         let inner = self.inner.clone();
@@ -322,6 +324,8 @@ impl JsHttpClient {
             timeout_ms,
             priority: catcher_core::types::observability::Priority::Normal,
             multipart: None,
+            no_auto_replay: false,
+            max_response_bytes: None,
         };
 
         let resp = self.inner.execute(request).await.map_err(to_napi_error)?;

@@ -186,12 +186,14 @@ pub struct RedirectConfig {
 
 ```rust
 pub struct HttpRequest {
-    pub method: HttpMethod,  // Get, Post, Put, Delete, Patch
+    pub method: HttpMethod,  // Get, Post, Put, Delete, Patch, Propfind, Report
     pub url: String,
     pub headers: HashMap<String, String>,
     pub body: Option<Vec<u8>>,
     pub content_type: Option<String>,
     pub timeout_ms: Option<u64>,
+    pub no_auto_replay: bool,             // 默认 false — 禁止传输层自动重发本请求
+    pub max_response_bytes: Option<u64>,  // 默认 None — 响应体字节预算
 }
 
 pub struct HttpResponse {
@@ -230,6 +232,47 @@ let mut headers = HashMap::new();
 headers.insert("Authorization".into(), "Bearer xxx".into());
 let resp = transport.get("/protected", None, Some(&headers)).await?;
 ```
+
+### WebDAV 方法与请求控制
+
+`HttpMethod` 包含 WebDAV 扩展方法 `PROPFIND` 与 `REPORT`（RFC 4918 / RFC 3253），
+普通执行（`execute`）与流式执行（`execute_stream`）均支持：请求体为原始字节
+（DAV XML），`Depth` 等自定义头原样发送，`207 Multi-Status` 作为普通响应返回
+（状态码 + 响应头 + 原始 body），XML 解析由调用方负责。
+
+```rust
+let mut headers = HashMap::new();
+headers.insert("Depth".into(), "1".into());
+let resp = transport
+    .execute(HttpRequest {
+        method: HttpMethod::PROPFIND,
+        url: "/dav/collection".into(),
+        headers,
+        body: Some(
+            br#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop/></d:propfind>"#
+                .to_vec(),
+        ),
+        content_type: Some("application/xml".into()),
+        ..Default::default()
+    })
+    .await?;
+assert_eq!(resp.status, 207); // Multi-Status，body 为未解析的 DAV XML
+```
+
+请求级控制：
+
+- **`no_auto_replay: bool`** — 禁止传输层自动重发本请求（覆盖重试中间件与 421 自动恢复重发）。
+  有副作用的请求（`If-Match` / `If-None-Match` 条件写、DELETE 等）应设置：
+  返回 5xx / 421、暂时性错误或发送后连接断开时，请求只发出一次；结果不确定时
+  由调用方读回核对。412（Precondition Failed）以 `HttpError { status: 412 }`
+  返回，调用方可区分。
+- **`max_response_bytes: Option<u64>`** — 响应体字节预算。流式执行中累计接收
+  超出预算时，传输层停止读取并断开连接（回调收到 `Error` 事件、方法返回错误），
+  不需要先缓冲整个响应；非流式执行中超出预算返回错误而非截断 body。
+
+禁止自动跳转使用客户端级 `RedirectConfig { follow: false }`（见上文）：关闭后
+返回原始 3xx 响应（含 `Location` 头），跳转目标不会被访问；调用方校验目标和
+认证适用范围后再决定是否发起新请求。
 
 ---
 

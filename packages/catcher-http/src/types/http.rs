@@ -14,6 +14,12 @@ pub enum HttpMethod {
     PUT,
     DELETE,
     PATCH,
+    /// WebDAV 集合查询（RFC 4918）。请求体为 DAV XML，响应常见 `207 Multi-Status`。
+    /// XML 解析由调用方负责。
+    PROPFIND,
+    /// 报告方法（RFC 3253 / CalDAV CardDAV 同步等）。请求体为 XML，
+    /// 响应常见 `207 Multi-Status`。XML 解析由调用方负责。
+    REPORT,
 }
 
 /// HTTP 请求（内部使用）
@@ -37,6 +43,20 @@ pub struct HttpRequest {
     /// Multipart form data (B-02). When set, overrides `body` and `content_type`.
     #[serde(skip)]
     pub multipart: Option<crate::transport::multipart::MultipartForm>,
+    /// 禁止传输层自动重放本请求（覆盖重试中间件与 421 自动恢复重发）。
+    ///
+    /// 有副作用的请求（条件写 `If-Match` / `If-None-Match`、DELETE 等）应设置此项：
+    /// 返回 5xx / 421、暂时性错误或发送后连接断开时，请求只发出一次，
+    /// 结果不确定时由调用方读回核对，而不是由传输层重发。
+    /// 默认 `false`（保持既有行为：配置了 `retry` 时按策略自动重试）。
+    #[serde(default)]
+    pub no_auto_replay: bool,
+    /// 响应体字节预算。流式执行（`execute_stream`）中累计接收超出预算时，
+    /// 传输层停止读取并断开连接（不缓冲整个响应），回调收到 `Error` 事件、
+    /// 方法返回错误。非流式执行（`execute`）中超出预算同样返回错误而非截断 body。
+    /// 默认 `None`（不限制，保持既有行为）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<u64>,
 }
 
 fn default_priority() -> catcher_core::types::observability::Priority {
