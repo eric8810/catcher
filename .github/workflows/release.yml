@@ -7,6 +7,12 @@ on:
         description: Expected version for both NAPI packages
         required: true
         type: string
+  # release-please.yml 在 Release PR 合并后创建的 tag 由 GITHUB_TOKEN 推送，
+  # 不会触发 push 事件（GitHub 平台限制），因此由 release-please.yml 发
+  # repository_dispatch 补触发发布。client_payload.kind: rust → npm + crates.io；
+  # core → pub.dev
+  repository_dispatch:
+    types: [release-published]
   push:
     tags:
       # 手动统一版本 tag
@@ -26,7 +32,12 @@ jobs:
   #    npm CLI 先尝试 OIDC，再回退到 token；检测到 npmrc 里有 token 时给出提醒。
   # ──────────────────────────────────────────────
   verify-npm-publish-env:
-    if: "!startsWith(github.ref, 'refs/tags/catcher_core-v')"
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'rust'
+          : !startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     permissions:
       id-token: write
     runs-on: ubuntu-latest
@@ -59,8 +70,12 @@ jobs:
       contents: read
       id-token: write
     if: >-
-      github.event_name != 'workflow_dispatch' &&
-      !startsWith(github.ref, 'refs/tags/catcher_core-v')
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'rust'
+          : github.event_name != 'workflow_dispatch' &&
+            !startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,7 +121,12 @@ jobs:
   # ──────────────────────────────────────────────
   publish-napi-http:
     needs: verify-npm-publish-env
-    if: "!startsWith(github.ref, 'refs/tags/catcher_core-v')"
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'rust'
+          : !startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: ${{ matrix.settings.host }}
     strategy:
       fail-fast: false
@@ -197,7 +217,12 @@ jobs:
 
   publish-napi-ws:
     needs: verify-npm-publish-env
-    if: "!startsWith(github.ref, 'refs/tags/catcher_core-v')"
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'rust'
+          : !startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: ${{ matrix.settings.host }}
     strategy:
       fail-fast: false
@@ -289,7 +314,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    if: "!startsWith(github.ref, 'refs/tags/catcher_core-v')"
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'rust'
+          : !startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -474,8 +504,12 @@ jobs:
   # ──────────────────────────────────────────────
   publish-rust:
     if: >-
-      github.event_name != 'workflow_dispatch' &&
-      !startsWith(github.ref, 'refs/tags/catcher_core-v')
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'rust'
+          : github.event_name != 'workflow_dispatch' &&
+            !startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -532,7 +566,12 @@ jobs:
   # 4. Flutter catcher_core — build native binaries
   # ──────────────────────────────────────────────
   build-native-android:
-    if: startsWith(github.ref, 'refs/tags/catcher_core-v')
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'core'
+          : startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: ubuntu-latest
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
@@ -598,7 +637,12 @@ jobs:
           retention-days: 1
 
   build-native-ios:
-    if: startsWith(github.ref, 'refs/tags/catcher_core-v')
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'core'
+          : startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
@@ -635,7 +679,12 @@ jobs:
           retention-days: 1
 
   build-native-macos:
-    if: startsWith(github.ref, 'refs/tags/catcher_core-v')
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'core'
+          : startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "10.15"
@@ -665,7 +714,12 @@ jobs:
           retention-days: 1
 
   build-native-windows:
-    if: startsWith(github.ref, 'refs/tags/catcher_core-v')
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'core'
+          : startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: windows-latest
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "z"
@@ -687,7 +741,12 @@ jobs:
           retention-days: 1
 
   build-native-linux:
-    if: startsWith(github.ref, 'refs/tags/catcher_core-v')
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'core'
+          : startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "z"
@@ -724,7 +783,12 @@ jobs:
   # ──────────────────────────────────────────────
   publish-flutter:
     needs: [build-native-android, build-native-ios, build-native-macos, build-native-windows, build-native-linux]
-    if: startsWith(github.ref, 'refs/tags/catcher_core-v')
+    if: >-
+      ${{
+        github.event_name == 'repository_dispatch'
+          ? github.event.client_payload.kind == 'core'
+          : startsWith(github.ref, 'refs/tags/catcher_core-v')
+      }}
     runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
