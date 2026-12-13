@@ -18,6 +18,9 @@ jobs:
     steps:
       - uses: googleapis/release-please-action@v5
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # GITHUB_TOKEN 创建的 tag 不触发 workflow（详见 AGENTS.md 方式二第 4 步）。
+          # 配置 RELEASE_PLEASE_TOKEN（个人 PAT）后，Release PR 合并产生的 tag
+          # 以个人身份推送，push 事件即可触发 release.yml 自动发布。
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
