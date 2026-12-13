@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// HTTP 方法
+///
+/// 已标记 `#[non_exhaustive]`：后续新增方法（如 WebDAV 扩展）属于非破坏性变更，
+/// 下游 `match` 需保留通配分支。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 pub enum HttpMethod {
     #[default]
     GET,
@@ -48,12 +52,15 @@ pub struct HttpRequest {
     /// 有副作用的请求（条件写 `If-Match` / `If-None-Match`、DELETE 等）应设置此项：
     /// 返回 5xx / 421、暂时性错误或发送后连接断开时，请求只发出一次，
     /// 结果不确定时由调用方读回核对，而不是由传输层重发。
+    /// 遇 421 时连接池仍会重建（返回 421 的连接被退役），原结果原样返回。
     /// 默认 `false`（保持既有行为：配置了 `retry` 时按策略自动重试）。
     #[serde(default)]
     pub no_auto_replay: bool,
     /// 响应体字节预算。流式执行（`execute_stream`）中累计接收超出预算时，
     /// 传输层停止读取并断开连接（不缓冲整个响应），回调收到 `Error` 事件、
     /// 方法返回错误。非流式执行（`execute`）中超出预算同样返回错误而非截断 body。
+    /// 两种执行方式均返回 [`catcher_core::CatcherError::ResponseTooLarge`]，
+    /// 携带 HTTP 状态码：错误响应（4xx / 5xx）超出预算时调用方仍可区分状态。
     /// 默认 `None`（不限制，保持既有行为）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_response_bytes: Option<u64>,

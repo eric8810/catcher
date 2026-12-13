@@ -236,8 +236,9 @@ let resp = transport.get("/protected", None, Some(&headers)).await?;
 ### WebDAV 方法与请求控制
 
 `HttpMethod` 包含 WebDAV 扩展方法 `PROPFIND` 与 `REPORT`（RFC 4918 / RFC 3253），
-普通执行（`execute`）与流式执行（`execute_stream`）均支持：请求体为原始字节
-（DAV XML），`Depth` 等自定义头原样发送，`207 Multi-Status` 作为普通响应返回
+已标记 `#[non_exhaustive]`（下游 `match` 需保留通配分支）。普通执行（`execute`）
+与流式执行（`execute_stream`）均支持：请求体为原始字节（DAV XML），`Depth` 等
+自定义头原样发送，`207 Multi-Status` 作为普通响应返回
 （状态码 + 响应头 + 原始 body），XML 解析由调用方负责。
 
 ```rust
@@ -265,10 +266,13 @@ assert_eq!(resp.status, 207); // Multi-Status，body 为未解析的 DAV XML
   有副作用的请求（`If-Match` / `If-None-Match` 条件写、DELETE 等）应设置：
   返回 5xx / 421、暂时性错误或发送后连接断开时，请求只发出一次；结果不确定时
   由调用方读回核对。412（Precondition Failed）以 `HttpError { status: 412 }`
-  返回，调用方可区分。
+  返回，调用方可区分。遇 421 时连接池仍会重建（返回 421 的连接被退役），
+  原 421 结果原样返回。
 - **`max_response_bytes: Option<u64>`** — 响应体字节预算。流式执行中累计接收
   超出预算时，传输层停止读取并断开连接（回调收到 `Error` 事件、方法返回错误），
-  不需要先缓冲整个响应；非流式执行中超出预算返回错误而非截断 body。
+  不需要先缓冲整个响应；非流式执行中超出预算返回错误而非截断 body。两种方式
+  均返回 `CatcherError::ResponseTooLarge { status, limit, received }`，携带
+  HTTP 状态码：错误响应（4xx / 5xx）超出预算时调用方仍可区分状态。
 
 禁止自动跳转使用客户端级 `RedirectConfig { follow: false }`（见上文）：关闭后
 返回原始 3xx 响应（含 `Location` 头），跳转目标不会被访问；调用方校验目标和

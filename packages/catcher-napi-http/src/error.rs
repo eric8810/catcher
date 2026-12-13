@@ -177,6 +177,19 @@ impl From<&CatcherError> for NativeErrorPayload {
                     ..Default::default()
                 },
             ),
+            CatcherError::ResponseTooLarge {
+                status,
+                limit,
+                received,
+            } => (
+                "RESPONSE_TOO_LARGE",
+                "response",
+                NativeErrorDetails {
+                    status: Some(*status),
+                    reason: Some(format!("received {received} bytes, budget {limit} bytes")),
+                    ..Default::default()
+                },
+            ),
             CatcherError::Internal(reason) => (
                 "INTERNAL_ERROR",
                 "internal",
@@ -245,5 +258,20 @@ mod tests {
         assert_eq!(value["code"], "HTTP_ERROR");
         assert_eq!(value["details"]["status"], 421);
         assert_eq!(value["details"]["body"], "misdirected");
+    }
+
+    #[test]
+    fn response_too_large_payload_preserves_status() {
+        let payload = NativeErrorPayload::from(&CatcherError::ResponseTooLarge {
+            status: 500,
+            limit: 100,
+            received: 4096,
+        });
+        let value = serde_json::to_value(payload).unwrap();
+
+        assert_eq!(value["code"], "RESPONSE_TOO_LARGE");
+        assert_eq!(value["phase"], "response");
+        assert_eq!(value["retryable"], false);
+        assert_eq!(value["details"]["status"], 500);
     }
 }

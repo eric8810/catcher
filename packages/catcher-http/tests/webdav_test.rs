@@ -671,7 +671,84 @@ async fn execute_rejects_body_over_byte_budget() {
         .expect_err("超出预算应返回错误而非截断 body");
 
     match err {
-        CatcherError::Internal(msg) => assert!(msg.contains("budget"), "got: {msg}"),
-        other => panic!("expected Internal(budget), got {other:?}"),
+        CatcherError::ResponseTooLarge { status, limit, .. } => {
+            assert_eq!(status, 200);
+            assert_eq!(limit, 100);
+        }
+        other => panic!("expected ResponseTooLarge, got {other:?}"),
     }
+}
+
+/// 错误响应超出预算时状态码仍可区分
+#[tokio::test]
+async fn execute_keeps_status_when_error_response_exceeds_byte_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/big"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("y".repeat(10 * 1024)))
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpClientConfig {
+        base_url: server.uri(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let err = transport
+        .execute(HttpRequest {
+            method: HttpMethod::GET,
+            url: "/big".into(),
+            max_response_bytes: Some(100),
+            ..Default::default()
+        })
+        .await
+        .expect_err("超出预算应返回错误而非截断 body");
+
+    match err {
+        CatcherError::ResponseTooLarge { status, limit, .. } => {
+            assert_eq!(status, 503, "错误响应的状态码不应因预算丢失");
+            assert_eq!(limit, 100);
+        }
+        other => panic!("expected ResponseTooLarge(503), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stream_error_reports_status_when_byte_budget_exceeded() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/big"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("y".repeat(10 * 1024)))
+        .mount(&server)
+        .await;
+
+    let transport = HttpTransport::new(HttpClientConfig {
+        base_url: server.uri(),
+        response_timeout_ms: 30_000,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let (events, result) = stream_events(
+        &transport,
+        HttpRequest {
+            method: HttpMethod::GET,
+            url: "/big".into(),
+            max_response_bytes: Some(100),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    match result.expect_err("超出预算应返回错误") {
+        CatcherError::ResponseTooLarge { status, .. } => assert_eq!(status, 503),
+        other => panic!("expected ResponseTooLarge(503), got {other:?}"),
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Error(m) if m.contains("budget"))),
+        "回调应收到预算超出的 Error 事件"
+    );
 }

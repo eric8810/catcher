@@ -60,6 +60,16 @@ pub enum CatcherError {
     #[error("SSE stream timeout after {0}ms")]
     SseTimeout(u64),
 
+    #[error("response body exceeded byte budget: received {received} bytes, budget {limit} bytes (HTTP {status})")]
+    ResponseTooLarge {
+        /// HTTP 状态码。
+        status: u16,
+        /// 调用方设定的响应体字节预算。
+        limit: u64,
+        /// 中止时累计接收到的字节数（含越界 chunk）。
+        received: u64,
+    },
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -80,6 +90,7 @@ impl CatcherError {
     /// - 编解码错误 → 不可重试（重试也不会变正确）
     /// - 熔断器打开 → 可重试（等恢复后重试）
     /// - 配置/内部错误 → 不可重试（需修复）
+    /// - 响应超出字节预算 → 不可重试（重试得到同一响应体）
     pub fn category(&self) -> ErrorCategory {
         match self {
             CatcherError::ConnectionTimeout(_)
@@ -108,7 +119,8 @@ impl CatcherError {
             | CatcherError::InvalidConfig(_)
             | CatcherError::Internal(_)
             | CatcherError::QueueTimeout(_)
-            | CatcherError::SseTimeout(_) => ErrorCategory::NonRetryable,
+            | CatcherError::SseTimeout(_)
+            | CatcherError::ResponseTooLarge { .. } => ErrorCategory::NonRetryable,
         }
     }
 }
@@ -239,6 +251,17 @@ mod tests {
     }
 
     #[test]
+    fn response_too_large_is_non_retryable() {
+        let err = CatcherError::ResponseTooLarge {
+            status: 200,
+            limit: 1024,
+            received: 2048,
+        };
+        assert_eq!(err.category(), ErrorCategory::NonRetryable);
+        assert!(err.to_string().contains("2048"));
+    }
+
+    #[test]
     fn clone_preserves_category() {
         let err = CatcherError::ConnectionTimeout(1000);
         let cloned = err.clone();
@@ -284,6 +307,11 @@ mod tests {
             CatcherError::DecodeError("d".into()),
             CatcherError::InvalidConfig("c".into()),
             CatcherError::SseTimeout(5000),
+            CatcherError::ResponseTooLarge {
+                status: 200,
+                limit: 1024,
+                received: 2048,
+            },
             CatcherError::Internal("i".into()),
         ];
         for err in &errors {

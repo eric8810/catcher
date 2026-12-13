@@ -352,6 +352,7 @@ impl HttpTransport {
     /// 当前传输实例的连接池，并在新连接上重试一次；其他传输实例和飞行中的
     /// 请求不受影响。设置 `HttpRequest::no_auto_replay` 时跳过该 421 恢复重发
     /// （issue #41）：有副作用的请求只发出一次，由调用方读回核对后自行决定。
+    /// 连接池仍会重建：返回 421 的连接被退役，调用方的后续请求走新连接。
     pub async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, CatcherError> {
         let retry_request = request.clone();
         let no_auto_replay = request.no_auto_replay;
@@ -362,7 +363,7 @@ impl HttpTransport {
                 request,
             )
             .await;
-        if no_auto_replay || !matches!(&result, Err(CatcherError::HttpError { status: 421, .. })) {
+        if !matches!(&result, Err(CatcherError::HttpError { status: 421, .. })) {
             return result;
         }
 
@@ -370,7 +371,11 @@ impl HttpTransport {
         // non-idempotent method, over a different connection. Rebuilding this
         // transport's client retires its pooled connections without cancelling
         // unrelated in-flight requests or touching other HttpTransport values.
+        // no_auto_replay 只约束重发；连接池照常重建，原 421 结果原样返回。
         self.network_changed()?;
+        if no_auto_replay {
+            return result;
+        }
         self.metrics.increment_http_retries();
         let (_, retry_result) = self
             .execute_with_token(0, tokio_util::sync::CancellationToken::new(), retry_request)
@@ -682,15 +687,20 @@ impl HttpTransport {
                 chunk_opt = stream.next() => {
                     match chunk_opt {
                         Some(Ok(chunk)) => {
-                            // 字节预算：超出时丢弃该 chunk 并停止读取（不缓冲整个响应）
+                            // 字节预算：超出时整块丢弃该 chunk 并停止读取（不缓冲整个响应）
                             if let Some(limit) = budget {
-                                if received + chunk.len() as u64 > limit {
-                                    let msg =
-                                        format!("response byte budget exceeded: budget {limit} bytes");
-                                    chunk_callback(StreamEvent::Error(msg.clone()));
-                                    return Err(CatcherError::Internal(msg));
+                                let total = received.saturating_add(chunk.len() as u64);
+                                if total > limit {
+                                    chunk_callback(StreamEvent::Error(format!(
+                                        "response byte budget exceeded: budget {limit} bytes"
+                                    )));
+                                    return Err(CatcherError::ResponseTooLarge {
+                                        status,
+                                        limit,
+                                        received: total,
+                                    });
                                 }
-                                received += chunk.len() as u64;
+                                received = total;
                             }
                             chunk_callback(StreamEvent::Chunk(chunk));
                         }
@@ -883,9 +893,11 @@ async fn execute_http_request(
                 let chunk = chunk.map_err(|e| CatcherError::Internal(format!("read body: {e}")))?;
                 received += chunk.len() as u64;
                 if received > limit {
-                    return Err(CatcherError::Internal(format!(
-                        "response byte budget exceeded: {received} > {limit}"
-                    )));
+                    return Err(CatcherError::ResponseTooLarge {
+                        status,
+                        limit,
+                        received,
+                    });
                 }
                 body.extend_from_slice(&chunk);
             }
@@ -1121,6 +1133,41 @@ mod tests {
         assert_eq!(transport.network_generation.load(Ordering::SeqCst), 1);
         assert_eq!(transport.metrics().http_retries, 1);
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// no_auto_replay 遇 421：请求只发一次，连接池仍被重建。
+    #[tokio::test]
+    async fn misdirected_no_auto_replay_resets_pool_without_replay() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/dav/res"))
+            .respond_with(ResponseTemplate::new(421).set_body_string("misdirected"))
+            .mount(&server)
+            .await;
+
+        let transport = HttpTransport::new(HttpClientConfig {
+            base_url: server.uri(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let error = transport
+            .execute(HttpRequest {
+                method: HttpMethod::PUT,
+                url: "/dav/res".into(),
+                no_auto_replay: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, CatcherError::HttpError { status: 421, .. }));
+        assert_eq!(transport.network_generation.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.metrics().http_retries, 0);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]
