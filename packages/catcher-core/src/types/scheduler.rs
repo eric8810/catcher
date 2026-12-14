@@ -26,10 +26,6 @@ pub struct QueueConfig {
     #[serde(default = "default_queue_capacity")]
     pub queue_capacity: usize,
 
-    /// 默认任务超时（毫秒）
-    #[serde(default = "default_timeout")]
-    pub default_timeout_ms: u64,
-
     /// 并发模式
     #[serde(default)]
     pub concurrency_mode: ConcurrencyMode,
@@ -41,16 +37,12 @@ fn default_max_concurrency() -> usize {
 fn default_queue_capacity() -> usize {
     1024
 }
-fn default_timeout() -> u64 {
-    30_000
-}
 
 impl Default for QueueConfig {
     fn default() -> Self {
         Self {
             max_concurrency: default_max_concurrency(),
             queue_capacity: default_queue_capacity(),
-            default_timeout_ms: default_timeout(),
             concurrency_mode: ConcurrencyMode::Fixed(50),
         }
     }

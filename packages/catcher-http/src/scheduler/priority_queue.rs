@@ -11,7 +11,6 @@ type BoxedFuture<T> = Pin<Box<dyn std::future::Future<Output = Result<T, Catcher
 struct PrioritizedTask<T: Send + 'static> {
     #[allow(dead_code)]
     priority: Priority,
-    timeout_ms: u64,
     future: BoxedFuture<T>,
     respond_to: oneshot::Sender<Result<T, CatcherError>>,
 }
@@ -25,7 +24,6 @@ pub struct PriorityRequestQueue<T: Send + 'static> {
     high_tx: mpsc::Sender<PrioritizedTask<T>>,
     low_tx: mpsc::Sender<PrioritizedTask<T>>,
     semaphore: Arc<Semaphore>,
-    config: QueueConfig,
 }
 
 impl<T: Send + 'static> PriorityRequestQueue<T> {
@@ -51,17 +49,11 @@ impl<T: Send + 'static> PriorityRequestQueue<T> {
                 tokio::spawn(async move {
                     let _permit = s.acquire().await;
 
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_millis(task.timeout_ms),
-                        task.future,
-                    )
-                    .await;
-
-                    let response = match result {
-                        Ok(Ok(val)) => Ok(val),
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => Err(CatcherError::QueueTimeout(task.timeout_ms)),
-                    };
+                    // 事件驱动（#58）：排队（acquire）无定时器，等的就是消费事件；
+                    // 执行阶段超时由 execute_http_request 内部的 req.timeout()
+                    // 按 request.timeout_ms / response_timeout_ms 强制并分类为
+                    // RequestTimeout（不再重复包一层 QueueTimeout）
+                    let response = task.future.await;
 
                     let _ = task.respond_to.send(response);
                 });
@@ -72,7 +64,6 @@ impl<T: Send + 'static> PriorityRequestQueue<T> {
             high_tx,
             low_tx,
             semaphore: sem,
-            config,
         }
     }
 
@@ -80,7 +71,6 @@ impl<T: Send + 'static> PriorityRequestQueue<T> {
     pub async fn submit<F, Fut>(
         &self,
         priority: Priority,
-        timeout_ms: Option<u64>,
         operation: F,
     ) -> Result<T, CatcherError>
     where
@@ -90,7 +80,6 @@ impl<T: Send + 'static> PriorityRequestQueue<T> {
         let (tx, rx) = oneshot::channel();
         let task = PrioritizedTask {
             priority,
-            timeout_ms: timeout_ms.unwrap_or(self.config.default_timeout_ms),
             future: Box::pin(operation()),
             respond_to: tx,
         };
@@ -125,36 +114,32 @@ mod tests {
         let config = QueueConfig {
             max_concurrency: 5,
             queue_capacity: 10,
-            default_timeout_ms: 5000,
             concurrency_mode: catcher_core::types::scheduler::ConcurrencyMode::Fixed(5),
         };
         let queue: PriorityRequestQueue<Vec<u8>> = PriorityRequestQueue::new(config);
-        let result = queue
-            .submit(Priority::Normal, None, || async { Ok(b"hello".to_vec()) })
-            .await;
+        let result = queue.submit(Priority::Normal, || async { Ok(b"hello".to_vec()) }).await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), b"hello");
     }
 
+    /// 事件驱动排队（#58）：排队阶段无定时器，长任务拿到执行槽后完整执行；
+    /// 执行超时由 execute_http_request 内部按 request.timeout_ms 强制并分类为
+    /// RequestTimeout，不再经队列产生 QueueTimeout。
     #[tokio::test]
-    async fn queue_timeout() {
+    async fn long_task_completes_without_queue_timer() {
         let config = QueueConfig {
             max_concurrency: 1,
             queue_capacity: 10,
-            default_timeout_ms: 10,
             concurrency_mode: catcher_core::types::scheduler::ConcurrencyMode::Fixed(1),
         };
         let queue: PriorityRequestQueue<Vec<u8>> = PriorityRequestQueue::new(config);
         let result = queue
-            .submit(Priority::Normal, None, || async {
+            .submit(Priority::Normal, || async {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 Ok(b"ok".to_vec())
             })
             .await;
-        match result {
-            Err(CatcherError::QueueTimeout(_)) => {} // expected
-            other => panic!("expected QueueTimeout, got {other:?}"),
-        }
+        assert_eq!(result.unwrap(), b"ok");
     }
 
     #[tokio::test]
@@ -165,7 +150,6 @@ mod tests {
         let config = QueueConfig {
             max_concurrency: 1,
             queue_capacity: 10,
-            default_timeout_ms: 5000,
             concurrency_mode: catcher_core::types::scheduler::ConcurrencyMode::Fixed(1),
         };
         let queue = Arc::new(PriorityRequestQueue::<Vec<u8>>::new(config));
@@ -173,20 +157,16 @@ mod tests {
         // Submit both tasks, then verify they complete successfully
         let q1 = queue.clone();
         let h1 = tokio::spawn(async move {
-            q1.submit(Priority::Low, None, || async move { Ok(b"low".to_vec()) })
+            q1.submit(Priority::Low, || async move { Ok(b"low".to_vec()) })
                 .await
                 .unwrap()
         });
 
         let q2 = queue.clone();
         let h2 = tokio::spawn(async move {
-            q2.submit(
-                Priority::Critical,
-                None,
-                || async move { Ok(b"high".to_vec()) },
-            )
-            .await
-            .unwrap()
+            q2.submit(Priority::Critical, || async move { Ok(b"high".to_vec()) })
+                .await
+                .unwrap()
         });
 
         let (r1, r2) = tokio::join!(h1, h2);
