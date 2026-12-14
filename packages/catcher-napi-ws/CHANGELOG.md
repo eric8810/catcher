@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.0](https://github.com/eric8810/catcher/compare/catcher-napi-ws-v2.0.0...catcher-napi-ws-v2.1.0) (2026-12-14)
+
+
+### Bug Fixes
+
+* add repository field to npm packages and fix macOS cargo path ([d72ce91](https://github.com/eric8810/catcher/commit/d72ce91d0b3904bda6b70bfe9c7ed91f0ac6a8a3))
+* npm repository field + macOS cargo path for 2.0.0 release ([2f93845](https://github.com/eric8810/catcher/commit/2f93845b8304f7e0b3463b891ac41046d2b2b11e))
+
 ## [2.0.0](https://github.com/eric8810/catcher/compare/catcher-napi-ws-v1.0.0...catcher-napi-ws-v2.0.0) (2026-12-13)
 
 

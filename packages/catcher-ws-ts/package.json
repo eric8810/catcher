@@ -1,6 +1,6 @@
 {
   "name": "@eric8810/catcher-ws",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Catcher WebSocket client — resilient reconnect, multi-endpoint racing, msgpack codec",
   "type": "module",
   "main": "./dist/index.js",
