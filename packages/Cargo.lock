@@ -348,11 +348,11 @@ dependencies = [
 
 [[package]]
 name = "catcher"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "catcher-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "catcher-dns"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "catcher-core",
  "futures-util",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "catcher-ffi"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "catcher-core",
  "catcher-http",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "catcher-http"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "async-trait",
  "backon",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "catcher-napi-http"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "catcher-napi-ws"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "catcher-ws",
  "napi",
@@ -456,14 +456,14 @@ dependencies = [
 
 [[package]]
 name = "catcher-test-support"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "catcher-uniffi"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "catcher-core",
  "catcher-http",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "catcher-ws"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "backon",
  "base64 0.22.1",

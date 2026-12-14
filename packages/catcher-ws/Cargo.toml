@@ -1,6 +1,6 @@
 [package]
 name = "catcher-ws"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "WebSocket client for catcher — resilient reconnect, heartbeat, multi-endpoint racing"
 license = "MIT"
@@ -14,8 +14,8 @@ rustls-tls = ["yawc/rustls-ring", "reqwest/rustls"]
 system-proxy = ["catcher-dns/system-proxy"]
 
 [dependencies]
-catcher-core = { path = "../catcher-core", version = "2.0.0" }
-catcher-dns = { path = "../catcher-dns", version = "2.0.0", features = ["reqwest-resolver"] }
+catcher-core = { path = "../catcher-core", version = "2.1.0" }
+catcher-dns = { path = "../catcher-dns", version = "2.1.0", features = ["reqwest-resolver"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
 futures-util = "0.3"
 backon = "1"

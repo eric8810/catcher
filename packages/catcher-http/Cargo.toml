@@ -1,6 +1,6 @@
 [package]
 name = "catcher-http"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "HTTP client for catcher — resilient transport with retry, circuit breaker, priority scheduling"
 license = "MIT"
@@ -15,8 +15,8 @@ napi = ["dep:napi", "dep:napi-derive"]
 system-proxy = ["catcher-dns/system-proxy"]
 
 [dependencies]
-catcher-core = { path = "../catcher-core", version = "2.0.0" }
-catcher-dns = { path = "../catcher-dns", version = "2.0.0", default-features = false }
+catcher-core = { path = "../catcher-core", version = "2.1.0" }
+catcher-dns = { path = "../catcher-dns", version = "2.1.0", default-features = false }
 
 # ── 异步运行时 ──
 tokio = { version = "1", features = ["sync", "time", "net", "io-util", "macros"] }

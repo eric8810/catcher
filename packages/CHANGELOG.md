@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.1.0](https://github.com/eric8810/catcher/compare/catcher-rust-v2.0.0...catcher-rust-v2.1.0) (2026-12-14)
+
+
+### Features
+
+* **dns:** channel health probing, stats, captive portal, netwatch (P1) ([6fa3222](https://github.com/eric8810/catcher/commit/6fa32225be304a2abdbaca2486e5c42b532f9359))
+* **dns:** multi-channel DNS routing with trust ladder (DNS-R1~R4, P0) ([45e1fb2](https://github.com/eric8810/catcher/commit/45e1fb251bca182c5d860c70e8ebe9ef0daf6793))
+* **dns:** multi-channel DNS routing with trust ladder (P0) ([435d155](https://github.com/eric8810/catcher/commit/435d155201807508344f5f271d4a3044cc28c00b))
+
+
+### Bug Fixes
+
+* **dns:** health demotion off by default, opt-in via health.enabled ([7c979f0](https://github.com/eric8810/catcher/commit/7c979f0eff76743a9a818532c43619f72232239d))
+* **dns:** health demotion off by default, opt-in via health.enabled ([70f272b](https://github.com/eric8810/catcher/commit/70f272b80e4d42cad47709e89335ea54e9d312e4))
+* **dns:** satisfy clippy (type alias for race futures, drop unused helper) ([f4ea9e4](https://github.com/eric8810/catcher/commit/f4ea9e418bba1b73819010e565759fddb01a0605))
+* **scheduler:** event-driven queue, drop redundant execution timer ([#58](https://github.com/eric8810/catcher/issues/58)) ([19ece8e](https://github.com/eric8810/catcher/commit/19ece8e3ad318d3468cf38e530888b28d90d0f21))
+* **scheduler:** event-driven queue, drop redundant execution timer ([#58](https://github.com/eric8810/catcher/issues/58)) ([a2020b0](https://github.com/eric8810/catcher/commit/a2020b07744587fc522acbc1b9f838a31f79bfc5))
+* **test:** raise napi-error-contract timeout budget to avoid queue flake ([59a2a7c](https://github.com/eric8810/catcher/commit/59a2a7c3bf50f8a0f212577b55a1026ebfa2cefa))
+* **test:** stabilize napi-error-contract timeout flake ([4c12ffb](https://github.com/eric8810/catcher/commit/4c12ffb91022f7df97e86689b67d386178135d32))
+
 ## [2.0.0](https://github.com/eric8810/catcher/compare/catcher-rust-v1.0.0...catcher-rust-v2.0.0) (2026-12-13)
 
 
