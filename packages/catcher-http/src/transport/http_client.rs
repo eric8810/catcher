@@ -85,7 +85,6 @@ impl HttpTransport {
                 let queue_config = catcher_core::types::scheduler::QueueConfig {
                     max_concurrency: config.max_concurrency as usize,
                     queue_capacity: 1024,
-                    default_timeout_ms: config.response_timeout_ms,
                     concurrency_mode: catcher_core::types::scheduler::ConcurrencyMode::Fixed(
                         config.max_concurrency as usize,
                     ),
@@ -427,11 +426,10 @@ impl HttpTransport {
             let clients = self.clients();
             let config = self.config.clone();
             let priority = request.priority;
-            let timeout_ms = request.timeout_ms;
             let no_auto_replay = request.no_auto_replay;
 
             let queue_result = tokio::select! {
-                r = queue.submit(priority, timeout_ms, move || {
+                r = queue.submit(priority, move || {
                     let clients = clients.clone();
                     let cfg = config.clone();
                     async move {
