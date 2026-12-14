@@ -104,7 +104,9 @@ describe('@eric8810/catcher-napi-http error contract', () => {
     const client = new HttpClient({
       base_url: `http://127.0.0.1:${timeoutServerPort}`,
       connect_timeout_ms: 500,
-      response_timeout_ms: 50,
+      // 预算需大于排队等待：queue 超时复用 response_timeout_ms（见 issue #58），
+      // 50ms 在 CI 高负载下会先触发队列超时导致分类 flaky
+      response_timeout_ms: 300,
     })
 
     const error = await client.get('/never-responds').catch((reason) => reason)
@@ -114,7 +116,7 @@ describe('@eric8810/catcher-napi-http error contract', () => {
       code: 'REQUEST_TIMEOUT',
       phase: 'request',
       retryable: true,
-      details: { timeoutMs: 50 },
+      details: { timeoutMs: 300 },
     })
   })
 })
