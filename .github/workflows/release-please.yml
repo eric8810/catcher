@@ -16,9 +16,10 @@ jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
-      # GITHUB_TOKEN 创建的 tag 不触发 push 事件（GitHub 平台限制），
-      # 发布由下面的 dispatch 步骤补触发（repository_dispatch 允许由
-      # GITHUB_TOKEN 触发），全程无需个人凭据。
+      # GITHUB_TOKEN 创建的 tag 不触发 push 事件（GitHub 平台限制）。
+      # 发布由下面的 dispatch 步骤以 workflow_dispatch 补触发——pub.dev 的
+      # GitHub Actions 发布只接受 push/workflow_dispatch 事件来源，
+      # repository_dispatch 会被拒，全程无需个人凭据。
       - uses: googleapis/release-please-action@v5
         id: release
         with:
@@ -48,10 +49,9 @@ jobs:
               *) continue ;;
             esac
             echo "dispatching release for $tag (kind=$kind)"
-            gh api "repos/${GITHUB_REPOSITORY}/dispatches" \
-              -f event_type=release-published \
-              -f "client_payload[kind]=$kind" \
-              -f "client_payload[tag]=$tag"
+            gh workflow run release.yml --ref master \
+              -f kind="$kind" \
+              -f tag="$tag"
             count=$((count + 1))
           done <<< "$tags"
           echo "dispatched: $count"

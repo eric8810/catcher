@@ -4,13 +4,26 @@ on:
   workflow_dispatch:
     inputs:
       expected_napi_version:
-        description: Expected version for both NAPI packages
-        required: true
+        description: Expected version for both NAPI packages (manual release only)
+        required: false
+        type: string
+      # 自动发版路由（release-please.yml dispatch）：rust → npm + crates.io；
+      # core → pub.dev。手动触发（不带 kind）保持原手动发布语义。pub.dev 的
+      # GitHub Actions 发布只接受 push/workflow_dispatch 事件来源，不接受
+      # repository_dispatch，因此自动链路必须走 workflow_dispatch。
+      kind:
+        description: 'Automated release line: rust | core (empty = manual release)'
+        required: false
+        type: string
+      tag:
+        description: 'Release tag (informational)'
+        required: false
         type: string
   # release-please.yml 在 Release PR 合并后创建的 tag 由 GITHUB_TOKEN 推送，
   # 不会触发 push 事件（GitHub 平台限制），因此由 release-please.yml 发
-  # repository_dispatch 补触发发布。client_payload.kind: rust → npm + crates.io；
-  # core → pub.dev
+  # 自动链路走 workflow_dispatch（pub.dev 发布只接受 push/workflow_dispatch
+  # 事件来源，repository_dispatch 会被拒绝）；kind: rust → npm + crates.io，
+  # core → pub.dev。repository_dispatch 保留为兼容入口
   repository_dispatch:
     types: [release-published]
   push:
@@ -34,6 +47,7 @@ jobs:
   verify-npm-publish-env:
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'rust') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'rust') ||
       (github.event_name != 'repository_dispatch' && !startsWith(github.ref, 'refs/tags/catcher_core-v'))
     permissions:
       id-token: write
@@ -68,6 +82,7 @@ jobs:
       id-token: write
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'rust') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'rust') ||
       (github.event_name != 'repository_dispatch' &&
         github.event_name != 'workflow_dispatch' &&
         !startsWith(github.ref, 'refs/tags/catcher_core-v'))
@@ -118,6 +133,7 @@ jobs:
     needs: verify-npm-publish-env
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'rust') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'rust') ||
       (github.event_name != 'repository_dispatch' && !startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: ${{ matrix.settings.host }}
     strategy:
@@ -151,7 +167,7 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - name: Validate manual napi-http release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.kind == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -211,6 +227,7 @@ jobs:
     needs: verify-npm-publish-env
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'rust') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'rust') ||
       (github.event_name != 'repository_dispatch' && !startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: ${{ matrix.settings.host }}
     strategy:
@@ -244,7 +261,7 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - name: Validate manual napi-ws release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.kind == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -305,6 +322,7 @@ jobs:
       id-token: write
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'rust') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'rust') ||
       (github.event_name != 'repository_dispatch' && !startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: ubuntu-latest
     steps:
@@ -316,7 +334,7 @@ jobs:
           cache: pnpm
           registry-url: https://registry.npmjs.org
       - name: Validate manual NAPI release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.kind == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -491,6 +509,7 @@ jobs:
   publish-rust:
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'rust') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'rust') ||
       (github.event_name != 'repository_dispatch' &&
         github.event_name != 'workflow_dispatch' &&
         !startsWith(github.ref, 'refs/tags/catcher_core-v'))
@@ -552,6 +571,7 @@ jobs:
   build-native-android:
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'core') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'core') ||
       (github.event_name != 'repository_dispatch' && startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: ubuntu-latest
     env:
@@ -620,6 +640,7 @@ jobs:
   build-native-ios:
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'core') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'core') ||
       (github.event_name != 'repository_dispatch' && startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: macos-latest
     env:
@@ -659,6 +680,7 @@ jobs:
   build-native-macos:
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'core') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'core') ||
       (github.event_name != 'repository_dispatch' && startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: macos-latest
     env:
@@ -691,6 +713,7 @@ jobs:
   build-native-windows:
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'core') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'core') ||
       (github.event_name != 'repository_dispatch' && startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: windows-latest
     env:
@@ -715,6 +738,7 @@ jobs:
   build-native-linux:
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'core') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'core') ||
       (github.event_name != 'repository_dispatch' && startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: ubuntu-latest
     env:
@@ -754,6 +778,7 @@ jobs:
     needs: [build-native-android, build-native-ios, build-native-macos, build-native-windows, build-native-linux]
     if: >-
       (github.event_name == 'repository_dispatch' && github.event.client_payload.kind == 'core') ||
+      (github.event_name == 'workflow_dispatch' && inputs.kind == 'core') ||
       (github.event_name != 'repository_dispatch' && startsWith(github.ref, 'refs/tags/catcher_core-v'))
     runs-on: macos-latest
     env:
